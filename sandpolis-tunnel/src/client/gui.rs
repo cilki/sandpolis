@@ -1,7 +1,7 @@
-//! GUI for the Tunnel layer: a per-node table of tunnels, and decorated
+//! GUI for the Tunnel subsystem: a per-node table of tunnels, and decorated
 //! world-view links between the endpoints of every active tunnel.
 //!
-//! The link decoration mirrors the probe layer's: a base line with two parallel
+//! The link decoration mirrors the probe subsystem's: a base line with two parallel
 //! dotted lines travelling in opposite directions, their speed tracking
 //! throughput, and a hover tooltip showing the current rate and cumulative
 //! total. Throughput is derived by differencing the cumulative byte counters on
@@ -19,15 +19,14 @@ use gesso::ui::table::{TableData, TableRow, bind_table, table};
 use gesso::ui::theme::{Role, Theme};
 use gesso::ui::tooltip::WorldTooltip;
 use gesso::ui::widgets::{heading, text};
-use sandpolis_client::gui::input::CurrentLayer;
 use sandpolis_client::gui::node::NodeEntity;
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-const LAYER: &str = "Tunnel";
+const SUBSYSTEM: &str = "Tunnel";
 
 /// How far the cursor may sit from a link and still hover it, in world units.
 const HOVER_RADIUS: f32 = 12.0;
@@ -242,13 +241,9 @@ fn render_tunnel_links(
     mut gizmos: Gizmos,
     time: Res<Time>,
     theme: Res<Theme>,
-    current_layer: Res<CurrentLayer>,
     links: Res<TunnelLinks>,
     nodes: Query<(&Transform, &NodeEntity, Option<&Visibility>)>,
 ) {
-    if current_layer.0.name() != LAYER {
-        return;
-    }
     let positions = node_positions(&nodes);
     let elapsed = time.elapsed_secs();
 
@@ -283,17 +278,16 @@ fn render_tunnel_links(
 /// Offer a tooltip for whichever tunnel link the cursor is closest to.
 fn hover_tunnel_links(
     ui_pointer: Res<UiPointerState>,
-    current_layer: Res<CurrentLayer>,
     links: Res<TunnelLinks>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
     nodes: Query<(&Transform, &NodeEntity, Option<&Visibility>)>,
     mut tooltip: ResMut<WorldTooltip>,
     // Whether the tooltip currently showing is ours, so ending a hover can't
-    // clear one another layer put there.
+    // clear one another subsystem put there.
     mut showing: Local<bool>,
 ) {
-    let hovered = if ui_pointer.over_ui_blocking || current_layer.0.name() != LAYER {
+    let hovered = if ui_pointer.over_ui_blocking {
         None
     } else {
         cursor_world_position(&windows, &cameras).and_then(|cursor| {
@@ -403,10 +397,10 @@ impl Plugin for TunnelClientPlugin {
         app.init_resource::<TunnelLinks>();
         app.add_systems(Update, (sample_tunnel_traffic, hover_tunnel_links));
         app.add_systems(PostUpdate, render_tunnel_links);
-        app.register_layer_client(
-            LayerClientInfo::new(LayerName::from(LAYER), "Application-level tunnels")
+        app.register_subsystem_client(
+            SubsystemClientInfo::new(LayerName::from(SUBSYSTEM), "Application-level tunnels")
                 .with_panel(TunnelPanel)
-                .with_visible_instance_types(&[
+                .with_instance_types(&[
                     InstanceType::Agent,
                     InstanceType::Server,
                     InstanceType::Client,

@@ -1,5 +1,4 @@
 use crate::gui::edges::Edge;
-use crate::gui::input::CurrentLayer;
 use crate::gui::node::node_id;
 use bevy::prelude::*;
 use gesso::activity::ActivityLine;
@@ -150,18 +149,28 @@ pub fn despawn_completed_activity_lines(
 pub fn spawn_network_activity_lines(
     mut commands: Commands,
     edges: Query<&Edge>,
-    existing_activities: Query<&Activity>,
-    current_layer: Res<CurrentLayer>,
+    existing_activities: Query<(Entity, &Activity)>,
 ) {
-    // Only spawn on Network layer
-    if **current_layer != "Network" {
-        return;
+    let network_edges = || {
+        edges
+            .iter()
+            .filter(|edge| edge.subsystem.name() == "Network")
+    };
+
+    // The edges are rebuilt when the topology changes, so retire the lines of
+    // edges that are gone.
+    for (entity, activity) in existing_activities.iter() {
+        if activity.activity_type == ActivityType::NetworkTraffic
+            && !network_edges().any(|edge| edge.from == activity.from && edge.to == activity.to)
+        {
+            commands.entity(entity).despawn();
+        }
     }
 
-    // Spawn activity line for each edge (if not already exists)
-    for edge in edges.iter() {
+    // Spawn activity line for each network edge (if not already exists)
+    for edge in network_edges() {
         // Skip if activity line already exists
-        let exists = existing_activities.iter().any(|activity| {
+        let exists = existing_activities.iter().any(|(_, activity)| {
             activity.from == edge.from
                 && activity.to == edge.to
                 && activity.activity_type == ActivityType::NetworkTraffic
@@ -178,29 +187,5 @@ pub fn spawn_network_activity_lines(
             0.5,
             ActivityType::NetworkTraffic,
         ));
-    }
-}
-
-/// Despawn activity lines when switching away from their layer
-pub fn cleanup_layer_activity_lines(
-    mut commands: Commands,
-    activity_query: Query<(Entity, &Activity)>,
-    current_layer: Res<CurrentLayer>,
-) {
-    // Only keep activity lines relevant to current layer. A line belongs to the
-    // layer that raises it; if that layer isn't in this build nothing spawns the
-    // line in the first place, so there's nothing to gate on here.
-    for (entity, activity) in activity_query.iter() {
-        let should_keep = match activity.activity_type {
-            ActivityType::FileTransfer => **current_layer == "Filesystem",
-            ActivityType::NetworkTraffic => **current_layer == "Network",
-            ActivityType::ShellCommand => **current_layer == "Shell",
-            ActivityType::DesktopStream => **current_layer == "Desktop",
-            ActivityType::Snapshot => **current_layer == "Snapshot",
-        };
-
-        if !should_keep {
-            commands.entity(entity).despawn();
-        }
     }
 }

@@ -24,9 +24,7 @@ use gesso::node::WorldView;
 use gesso::ui::gating::UiPointerState;
 use gesso::ui::theme::{Role, Theme};
 use gesso::ui::tooltip::WorldTooltip;
-use sandpolis_client::gui::input::CurrentLayer;
 use sandpolis_client::gui::node::NodeEntity;
-use sandpolis_client::gui::ui::layer::LayerRegistry;
 use sandpolis_instance::InstanceId;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -126,16 +124,10 @@ pub(crate) fn render_probe_links(
     mut gizmos: Gizmos,
     time: Res<Time>,
     theme: Res<Theme>,
-    registry: Res<LayerRegistry>,
-    current_layer: Res<CurrentLayer>,
     traffic: Res<ProbeLinkTraffic>,
     probes: Query<(&Transform, &ProbeNode, Option<&Visibility>)>,
     gateways: Query<(&Transform, &NodeEntity, Option<&Visibility>), Without<ProbeNode>>,
 ) {
-    if !registry.show_probe_nodes(&current_layer) {
-        return;
-    }
-
     let gateway_positions = gateway_positions(&gateways);
     let elapsed = time.elapsed_secs();
 
@@ -174,8 +166,6 @@ pub(crate) fn render_probe_links(
 /// Offer a tooltip for whichever link the cursor is closest to.
 pub(crate) fn hover_probe_links(
     ui_pointer: Res<UiPointerState>,
-    registry: Res<LayerRegistry>,
-    current_layer: Res<CurrentLayer>,
     traffic: Res<ProbeLinkTraffic>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<WorldView>>,
@@ -183,10 +173,10 @@ pub(crate) fn hover_probe_links(
     gateways: Query<(&Transform, &NodeEntity, Option<&Visibility>), Without<ProbeNode>>,
     mut tooltip: ResMut<WorldTooltip>,
     // Whether the tooltip currently showing is ours, so ending a hover can't
-    // clear one another layer put there.
+    // clear one another subsystem put there.
     mut showing: Local<bool>,
 ) {
-    let hovered = if ui_pointer.over_ui_blocking || !registry.show_probe_nodes(&current_layer) {
+    let hovered = if ui_pointer.over_ui_blocking {
         None
     } else {
         cursor_world_position(&windows, &cameras).and_then(|cursor| {
@@ -217,10 +207,8 @@ pub(crate) fn hover_probe_links(
 /// Where every *visible* non-probe node sits, keyed by the instance it
 /// represents.
 ///
-/// Hidden gateways are dropped so their probes' links vanish with them: most
-/// layers showing probe nodes hide server nodes, and a link drawn to one would
-/// run off into empty canvas. In practice that leaves these links to the Network
-/// layer, the only one showing servers and probes together.
+/// Hidden gateways are dropped so their probes' links vanish with them rather
+/// than run off into empty canvas.
 fn gateway_positions(
     gateways: &Query<(&Transform, &NodeEntity, Option<&Visibility>), Without<ProbeNode>>,
 ) -> HashMap<InstanceId, Vec2> {

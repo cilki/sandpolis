@@ -34,11 +34,15 @@ A subsystem's runtime state lives in one or more _managers_ — `ShellManager`,
 `DatabaseManager`, `NetworkManager`, `RealmManager` — which are constructed at
 startup and held together in `InstanceState`.
 
-A subsystem may also provide at most one _layer_, which is strictly a GUI
-concept: the mode the client's layer picker chooses between, which decides node
-visibility, the toolbar, and the node panel body. `LayerName` names it, and
-because the mapping is one-to-one, a layer's name is its subsystem's name.
-Notifications and services are attributed to a layer so the client can group
+The GUI is a single view of the estate: every node is always on screen, and a
+node's panel has one tab per subsystem that has something to show for it (the
+shell subsystem's terminal on an agent, the desktop subsystem's viewer on a VNC
+probe). A subsystem registers its tab, and which nodes it applies to, as a
+`SubsystemClientInfo`. Actions that aren't about one node (deploy an agent,
+register a probe, log in) are registered as server actions and live on a tab of
+their own on server nodes. A subsystem is named by its `LayerName`, a name kept
+from when the GUI was organised into layers.
+Notifications and services are attributed to a subsystem so the client can group
 them.
 
 #### Instances
@@ -201,10 +205,10 @@ The world view itself is drawn by the `gesso` crate (a sibling checkout at
 force layout, links, terrains, the minimap, node effects, the node panel host
 and the `bevy_ui` toolkit (`gesso::ui`) all live there, along with the icons
 generic enough to share (`os/`, `protocol/`, `device/`, `account/`). gesso knows
-nothing about instances or layers. What stays in `sandpolis-client/src/gui` is
-everything that does: layers (the picker, toolbar, indicator and
-`LayerRegistry`), login and realm selection, the node and theme pickers, toasts,
-and the systems that turn the instance database into what gesso draws.
+nothing about instances or subsystems. What stays in `sandpolis-client/src/gui`
+is everything that does: the tabbed node panels and the `SubsystemRegistry`
+behind them, login and realm selection, the node and theme pickers, toasts, and
+the systems that turn the instance database into what gesso draws.
 
 The two meet through components and one resource rather than through hooks:
 
@@ -214,9 +218,11 @@ The two meet through components and one resource rather than through hooks:
 - `gui::edges::edge` and `gui::activity::activity_line` spawn the Sandpolis half
   (`Edge`, `Activity`) together with the gesso half (`Link`, `ActivityLine`).
   Always go through them.
-- Node panel bodies come from the current layer's `NodePanel`, which
-  `gui::node_panel::sync_active_node_panel` mirrors into gesso's
-  `ActiveNodePanel`. A panel reads its instance with
+- Node panel bodies come from a `TabbedPanel` over every registered subsystem's
+  `NodePanel`, which `gui::node_panel::sync_active_node_panel` puts in gesso's
+  `ActiveNodePanel`. Tabs are ordered by `TAB_ORDER` in
+  `sandpolis-client/src/gui/ui/subsystem.rs`, and a collapsed panel shows the
+  first tab's summary. A panel reads its instance with
   `PanelTargetExt::instance()`.
 - Marker components gesso renders (`Offline`, `NeedsCredentials`,
   `TerrainMember`, `PanelIcon`) are set by whichever subsystem knows.
@@ -292,13 +298,8 @@ cd android && ./gradlew assembleDebug
 > move toward a MVP and then a stable 1.0 release afterwards. This roadmap
 > outlines our overall requirements in no particular order.
 
-- On desktop, probe, and shell layers: servers are present in the graph (so we
-  have links), but they are not interactable. When the server layer is active,
-  only servers are shown and they become interactable. Clients are only present
-  in the graph when the client layer is active (servers are also present, but
-  not interactable).
 - Notifications currently only reach the user as a toast or an OS notification.
-  Add a notification center in the GUI (history, per-layer muting). When the
+  Add a notification center in the GUI (history, per-subsystem muting). When the
   client is running in the foreground, show in-app toasts and no OS-native
   notification. If the client is not running in the foreground, only show
   OS-native notifcations.
@@ -425,9 +426,9 @@ cd android && ./gradlew assembleDebug
     enable `maybe-async/is_sync` (cargo unifies it across the whole build and
     smb stops compiling) — that's why the ARP sweep in `scan.rs` is hand-rolled
     on `pnet` rather than using an ARP crate.
-- Node panels on probes in probe layer just show what protocols are supported -
-  to interact with probes, you use a more specific layer like desktop,
-  filesystem, etc.
+- A probe node's Probe tab just shows what protocols are supported - to
+  interact with probes, you use a more specific tab like desktop, filesystem,
+  etc.
 
 ## `sandpolis-filesystem`
 
@@ -436,7 +437,7 @@ cd android && ./gradlew assembleDebug
 - Client can mount remote filesystems via FUSE
 - Probe devices are browsed through `sandpolis_probe::filesystem`, a
   protocol-agnostic interface (list/stat/read/write/create_dir/remove/rename/
-  statfs) that the probe subsystem implements per protocol. This layer never
+  statfs) that the probe subsystem implements per protocol. This subsystem never
   sees NFS or SMB. The panel currently drives only list/stat/statfs; the
   mutating operations are already on the interface for the TODOs above.
 - Agents are browsed over `FsSessionStream` (`session.rs`): opening a node's
@@ -506,18 +507,19 @@ cd android && ./gradlew assembleDebug
   sandpolis-client/assets/network/ (these are what node panels show for
   instances)
 - Implement db sync permissions
-- Which nodes each layer shows, and the order they appear in the picker, are
-  declared on each layer's `LayerClientInfo` and by `LAYER_ORDER` in
-  `sandpolis-client/src/gui/ui/layer.rs`. The health layer now shows
-  docker/libvirt probes (its panel discriminates on `ctx.target.sub` like
-  shell/desktop/filesystem); ssh probes there are still pending. One probe
-  filter is still missing:
-  - The inventory layer should show probes that support ipmi/snmp
+- Which nodes each subsystem's tab appears on is declared on its
+  `SubsystemClientInfo`. The health tab appears on docker/libvirt probes (its
+  panel discriminates on `ctx.target.sub` like shell/desktop/filesystem); ssh
+  probes there are still pending. One probe filter is still missing:
+  - The inventory tab should appear on probes that support ipmi/snmp
   - It's blocked on its panel, which reads `ctx.target.instance`. For a probe
     node that's the gateway server's id, so it'd report the server's inventory
     as the device's. Shell, desktop, filesystem and health discriminate on
     `ctx.target.sub` and route probe targets to per-protocol code; inventory
-    needs the same before its nodes can appear.
+    needs the same before its tab can appear on them.
+- Server actions are global callbacks: they don't know which server node they
+  were clicked on. Deploy agent and register probe should default to that
+  server.
 - Revise how the realm config is updated
   - If a user modifies it, the server diffs the previous and reloads any
     subsystem that changed

@@ -1,4 +1,4 @@
-//! GUI components for the Snapshot layer.
+//! GUI components for the Snapshot subsystem.
 //!
 //! The node panel lists an agent's partitions and stored snapshots with
 //! per-row actions, and shows a progress bar while an operation runs. While
@@ -17,15 +17,14 @@ use gesso::ui::theme::{Role, Theme};
 use gesso::ui::widgets::{button, column, heading, muted, row, text};
 use sandpolis_client::gui::activity::{Activity, ActivityType, activity_line};
 use sandpolis_client::gui::edges::{Edge, edge};
-use sandpolis_client::gui::input::CurrentLayer;
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::network::NetworkManager;
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 use sandpolis_inventory::hardware::disk::partition::PartitionData;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-/// The snapshot layer's node panel.
+/// The snapshot subsystem's node panel.
 pub struct SnapshotPanel;
 
 impl NodePanel for SnapshotPanel {
@@ -286,18 +285,11 @@ fn spawn_snapshot_row(
 /// and toward the agent on an apply, and the line moves the same way.
 fn update_snapshot_activity(
     mut commands: Commands,
-    current_layer: Res<CurrentLayer>,
     network: Res<NetworkManager>,
     edges: Query<(Entity, &Edge)>,
     activities: Query<(Entity, &Activity)>,
     mut subscribed: Local<bool>,
 ) {
-    // Decorations belong to this layer; the shared cleanup systems cull them
-    // when the picker moves elsewhere.
-    if **current_layer != "Snapshot" {
-        return;
-    }
-
     // Operations for agents whose panels were never opened still need to
     // replicate down for their links to light up.
     if !*subscribed {
@@ -332,9 +324,9 @@ fn update_snapshot_activity(
     for &(from, to) in &desired {
         if !edges
             .iter()
-            .any(|(_, e)| e.layer.name() == "Snapshot" && e.from == from && e.to == to)
+            .any(|(_, e)| e.subsystem.name() == "Snapshot" && e.from == from && e.to == to)
         {
-            commands.spawn(edge(from, to, LayerName::from("Snapshot"), &current_layer));
+            commands.spawn(edge(from, to, LayerName::from("Snapshot")));
         }
         if !activities
             .iter()
@@ -345,7 +337,7 @@ fn update_snapshot_activity(
     }
 
     for (entity, edge) in edges.iter() {
-        if edge.layer.name() == "Snapshot" && !desired.contains(&(edge.from, edge.to)) {
+        if edge.subsystem.name() == "Snapshot" && !desired.contains(&(edge.from, edge.to)) {
             commands.entity(entity).despawn();
         }
     }
@@ -373,15 +365,15 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// The snapshot layer's client plugin.
+/// The snapshot subsystem's client plugin.
 pub struct SnapshotClientPlugin;
 
 impl Plugin for SnapshotClientPlugin {
     fn build(&self, app: &mut App) {
-        app.register_layer_client(
-            LayerClientInfo::new(LayerName::from("Snapshot"), "Cold partition snapshots")
+        app.register_subsystem_client(
+            SubsystemClientInfo::new(LayerName::from("Snapshot"), "Cold partition snapshots")
                 .with_panel(SnapshotPanel)
-                .with_visible_instance_types(&[InstanceType::Agent, InstanceType::Server]),
+                .with_instance_types(&[InstanceType::Agent, InstanceType::Server]),
         )
         .add_systems(Update, (drive_snapshot_lists, update_snapshot_activity));
     }

@@ -1,19 +1,17 @@
-//! Core layer registration.
+//! Core subsystem registration.
 //!
-//! The Network, Server and Client layers have no layer crate of their own, so
-//! they're registered here. Server gets a toolbar button that opens the existing
-//! login dialog; Network is the default layer and the only one showing every
-//! kind of node at once. All three need a registry entry so the layer picker,
-//! the node visibility filter and the node panel host see them.
+//! The Network, Server and Client subsystems have no crate of their own, so
+//! they're registered here. Network's panel says how this client reaches a node;
+//! Server contributes the action that opens the login dialog.
 //!
-//! The Agent layer is registered by `sandpolis_agent::client::gui::AgentClientPlugin`,
-//! which owns the deploy dialog and the stream behind it — neither of which this
-//! crate can reach, since `sandpolis-agent` depends on it rather than the other
-//! way around.
+//! The Agent subsystem is registered by
+//! `sandpolis_agent::client::gui::AgentClientPlugin`, which owns the deploy
+//! dialog and the stream behind it — neither of which this crate can reach,
+//! since `sandpolis-agent` depends on it rather than the other way around.
 
 use crate::gui::input::LoginDialogState;
 use crate::gui::node_panel::PanelTargetExt;
-use crate::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use crate::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use bevy::prelude::*;
 use gesso::ui::bind::bind_text;
 use gesso::ui::node_panel::{NodePanel, PanelCtx};
@@ -22,7 +20,7 @@ use gesso::ui::widgets::{heading, text};
 use sandpolis_instance::network::NetworkManager;
 use sandpolis_instance::{InstanceId, InstanceType};
 
-/// The Network layer's node panel: how this client reaches the node.
+/// The Network subsystem's node panel: how this client reaches the node.
 pub struct NetworkPanel {
     pub network: NetworkManager,
 }
@@ -126,36 +124,28 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Registers the Network and Server layers' clients.
-pub struct CoreLayerToolbarPlugin {
+/// Registers the Network and Server subsystems' clients.
+pub struct CoreSubsystemsPlugin {
     pub network: NetworkManager,
 }
 
-impl Plugin for CoreLayerToolbarPlugin {
+impl Plugin for CoreSubsystemsPlugin {
     fn build(&self, app: &mut App) {
-        app.register_layer_client(
-            LayerClientInfo::new("Network", "How instances reach each other")
+        app.register_subsystem_client(
+            SubsystemClientInfo::new("Network", "How instances reach each other")
                 .with_panel(NetworkPanel {
                     network: self.network.clone(),
                 })
-                // The topology layer: everything on the canvas at once, which
-                // makes it the one place a probe is drawn beside the gateway
-                // server that reaches it.
-                .with_visible_instance_types(&[
+                .with_instance_types(&[
                     InstanceType::Server,
                     InstanceType::Agent,
                     InstanceType::Client,
                 ])
-                .showing_probe_nodes(),
+                .on_probe_nodes(),
         );
-        app.register_layer_client(
-            LayerClientInfo::new("Client", "Connected client applications")
-                .with_visible_instance_types(&[InstanceType::Client]),
-        );
-        app.register_layer_client(
-            LayerClientInfo::new("Server", "Server instances in the cluster")
-                .with_visible_instance_types(&[InstanceType::Server])
-                .with_toolbar_action("Login to server", "toolbar/login.svg", |commands| {
+        app.register_subsystem_client(
+            SubsystemClientInfo::new("Server", "Server instances in the cluster")
+                .with_server_action("Login to server", "toolbar/login.svg", |commands| {
                     commands.queue(|world: &mut World| {
                         if let Some(mut state) = world.get_resource_mut::<LoginDialogState>() {
                             state.show = true;

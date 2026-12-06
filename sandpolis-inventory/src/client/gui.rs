@@ -1,6 +1,6 @@
-//! GUI components for the Inventory layer.
+//! GUI components for the Inventory subsystem.
 //!
-//! Provides the system-information node panel and the layer's client plugin.
+//! Provides the system-information node panel and the subsystem's client plugin.
 //!
 //! The bounded quantities — CPU, memory, swap, per-filesystem storage — are all
 //! drawn with the shared [`gauge`] control, so "how full is it" reads the same
@@ -19,10 +19,8 @@ use gesso::ui::node_panel::{NodePanel, PanelCtx};
 use gesso::ui::table::{TableData, TableRow, bind_table, table};
 use gesso::ui::theme::Role;
 use gesso::ui::widgets::{heading, text};
-use sandpolis_client::gui::layer_visuals::utilization_tint;
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::queries::query_instance_metadata;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 
 /// Width a gauge is given inside a collapsed panel, whose own width is only
@@ -43,7 +41,7 @@ const MAX_VULNERABILITIES: usize = 200;
 /// yet.
 const MAX_OUTDATED: usize = 200;
 
-/// The inventory layer's node panel (system information).
+/// The inventory subsystem's node panel (system information).
 pub struct InventoryPanel;
 
 impl NodePanel for InventoryPanel {
@@ -403,42 +401,18 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// Hardware-type icon for a node while the Inventory layer is active.
-///
-/// OS type stands in for device class until the hardware inventory reports one
-/// directly.
-fn node_icon(id: InstanceId) -> &'static str {
-    match query_instance_metadata(id).map(|metadata| metadata.os_type) {
-        Ok(os_info::Type::Android) => "device/mobile.svg",
-        Ok(os_info::Type::Windows | os_info::Type::Macos) => "device/desktop.svg",
-        _ => "device/server.svg",
-    }
-}
-
-/// Tint a node by its memory pressure while the Inventory layer is active.
-fn node_tint(id: InstanceId) -> Color {
-    match query_memory(id) {
-        Ok(Some(memory)) => {
-            utilization_tint(memory.total.saturating_sub(memory.free), memory.total)
-        }
-        _ => Color::WHITE,
-    }
-}
-
-/// The inventory layer's client plugin.
+/// The inventory subsystem's client plugin.
 pub struct InventoryClientPlugin;
 
 impl Plugin for InventoryClientPlugin {
     fn build(&self, app: &mut App) {
-        app.register_layer_client(
-            LayerClientInfo::new(
+        app.register_subsystem_client(
+            SubsystemClientInfo::new(
                 LayerName::from("Inventory"),
                 "Hardware and software inventory",
             )
             .with_panel(InventoryPanel)
-            .with_visible_instance_types(&[InstanceType::Agent])
-            .with_node_icon(node_icon)
-            .with_node_tint(node_tint)
+            .with_instance_types(&[InstanceType::Agent])
             .with_services(),
         );
     }

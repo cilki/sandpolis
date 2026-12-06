@@ -1,6 +1,5 @@
-/// Filesystem layer example demonstrating:
+/// Filesystem example demonstrating:
 /// - Node panels with a filesystem usage gauge
-/// - Color-coded nodes based on disk usage
 /// - Activity lines for file transfers
 /// - OS-specific node icons
 use anyhow::Result;
@@ -30,6 +29,6 @@ async fn main() -> Result<()> {
     // - Simulated file transfers between instances
     // - Different OS types for varied icons
 
-    // Run the GUI (will start on Desktop layer, press F to switch to Filesystem)
+    // Run the GUI (expand an agent's panel and pick the Filesystem tab)
     sandpolis::client::gui::main(options, state).await
 }

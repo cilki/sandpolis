@@ -110,8 +110,8 @@ pub trait Service: Send + Sync + 'static {
     /// service's key, so changing it orphans the old [`ServiceData`] row.
     fn name(&self) -> &'static str;
 
-    /// The layer this service belongs to. Decides which layer's toolbar surfaces
-    /// it in the client.
+    /// The layer this service belongs to. Decides which subsystem's services
+    /// panel lists it in the client.
     fn layer(&self) -> LayerName;
 
     /// One line explaining what the service does, shown in the client.

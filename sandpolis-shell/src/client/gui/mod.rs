@@ -1,4 +1,4 @@
-//! GUI components for the Shell layer.
+//! GUI components for the Shell subsystem.
 //!
 //! Renders remote shell sessions through [`alacritty_terminal`], a headless VT
 //! emulator. Expanding a node's panel opens a [`ShellSessionStreamRequester`] to
@@ -23,7 +23,7 @@ use gesso::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use gesso::ui::theme::Role;
 use gesso::ui::widgets::{row, text};
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::network::stream::StreamMessage;
 use sandpolis_instance::{InstanceType, LayerName};
 use std::collections::HashMap;
@@ -127,7 +127,7 @@ struct TerminalGrid {
 #[derive(Component)]
 struct TerminalPendingStart;
 
-/// The shell layer's node panel (VT terminal).
+/// The shell subsystem's node panel (VT terminal).
 pub struct ShellPanel;
 
 impl NodePanel for ShellPanel {
@@ -291,7 +291,7 @@ fn start_pending_sessions(
             // worked once the session came up.
             SessionStart::NotReady => continue,
             SessionStart::Unsupported => {
-                // Nothing this layer can drive on the other end (an account
+                // Nothing this subsystem can drive on the other end (an account
                 // node, or a probe with no SSH). Stop asking.
                 commands.entity(entity).remove::<TerminalPendingStart>();
                 continue;
@@ -356,7 +356,7 @@ enum SessionStart {
     /// session comes up asynchronously after startup, so a panel expanded in
     /// the first second of a run lands here.
     NotReady,
-    /// Nothing this layer can open a shell to, now or later.
+    /// Nothing this subsystem can open a shell to, now or later.
     Unsupported,
 }
 
@@ -526,7 +526,7 @@ fn handle_terminal_resize(
     }
 }
 
-/// The shell layer's client plugin.
+/// The shell subsystem's client plugin.
 pub struct ShellClientPlugin;
 
 impl Plugin for ShellClientPlugin {
@@ -546,17 +546,15 @@ impl Plugin for ShellClientPlugin {
                 )
                     .chain(),
             )
-            .register_layer_client(
-                LayerClientInfo::new(
+            .register_subsystem_client(
+                SubsystemClientInfo::new(
                     LayerName::from("Shell"),
                     "Remote shell access and command execution",
                 )
                 .with_panel(ShellPanel)
-                .with_visible_instance_types(&[InstanceType::Agent])
-                .with_node_icon(|_| "shell/terminal.svg")
-                // SSH probes get a terminal just like agents do. Devices that
-                // expose nothing this layer can drive stay hidden.
-                .showing_probe_nodes_for(&["SSH"]),
+                .with_instance_types(&[InstanceType::Agent])
+                // SSH probes get a terminal just like agents do.
+                .on_probe_nodes_for(&["SSH"]),
             );
     }
 }

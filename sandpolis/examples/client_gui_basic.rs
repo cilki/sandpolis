@@ -1,9 +1,7 @@
 /// Basic GUI example demonstrating:
 /// - Node spawning from database with multiple nodes
 /// - Minimap rendering
-/// - Layer indicator
 /// - Camera controls (pan, zoom)
-/// - Layer switching (F/P/D keys)
 /// - Force-directed graph layout
 use anyhow::Result;
 use sandpolis::{InstanceState, MODELS, RuntimeOptions};

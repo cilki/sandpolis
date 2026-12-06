@@ -18,10 +18,12 @@ use gesso::ui::theme::{Role, Theme, ThemedBg, ThemedBorder, ThemedText};
 use gesso::ui::widgets::{button, heading, muted, row, text};
 use sandpolis_client::gui::node::{NodeEntity, node_id};
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, LayerRegistry, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{
+    ProbeProtocols, RegisterSubsystemClient, SubsystemClientInfo,
+};
 use sandpolis_instance::network::InstanceConnection;
 use sandpolis_instance::network::stream::{StreamId, StreamMessage};
-use sandpolis_instance::{InstanceId, LayerName};
+use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 use sandpolis_server::ServerUrl;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,7 +82,6 @@ pub fn spawn_probe_node(
     commands: &mut Commands,
     device: &RegisteredDevice,
     parent_position: Vec3,
-    visible: bool,
 ) {
     // Attach the probe to its owning server's node. Resolve the server URL to a
     // connected instance id; fall back to the recorded gateway if that server
@@ -123,16 +124,12 @@ pub fn spawn_probe_node(
             },
             restitution: Restitution::coefficient(0.7),
             transform: Transform::from_xyz(x, y, 0.0),
-            visibility: if visible {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            },
+            visibility: Visibility::Inherited,
         })
         .id();
 
-    // Deliberately not tagged with NodeSvg so the layer visual systems don't
-    // replace the icon or rescale it to regular node size.
+    // Deliberately not tagged with NodeSvg so gesso's node SVG scaling doesn't
+    // rescale it to regular node size.
     spawn_probe_icon(
         commands,
         asset_server,
@@ -213,8 +210,6 @@ pub fn scale_probe_node_svgs(
 pub fn update_probe_nodes(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
-    current_layer: Res<sandpolis_client::gui::input::CurrentLayer>,
-    registry: Res<LayerRegistry>,
     existing_probes: Query<(Entity, &ProbeNode)>,
     parent_nodes: Query<(&Transform, &NodeEntity), Without<ProbeNode>>,
 ) {
@@ -237,8 +232,7 @@ pub fn update_probe_nodes(
         if !existing_ids.contains(&device.id.body())
             && let Some(&parent_pos) = gateway_positions.get(&device.gateway)
         {
-            let visible = device_visible(&registry, &current_layer, &device.device);
-            spawn_probe_node(&asset_server, &mut commands, device, parent_pos, visible);
+            spawn_probe_node(&asset_server, &mut commands, device, parent_pos);
         }
     }
 
@@ -296,44 +290,6 @@ pub fn apply_probe_spring_forces(
             force.force += (force_direction * force_magnitude).truncate();
         }
     }
-}
-
-/// Update device node visibility based on the current layer.
-pub fn update_probe_node_visibility(
-    current_layer: Res<sandpolis_client::gui::input::CurrentLayer>,
-    registry: Res<LayerRegistry>,
-    mut probe_query: Query<(&ProbeNode, &mut Visibility)>,
-) {
-    if !current_layer.is_changed() {
-        return;
-    }
-    for (probe, mut visibility) in probe_query.iter_mut() {
-        let visible = device_by_id(probe.device_id)
-            .is_some_and(|device| device_visible(&registry, &current_layer, &device.device));
-        *visibility = if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-
-/// Whether `device`'s node should be visible while `layer` is active.
-///
-/// Layers other than Probe show a filtered subset: the Shell layer only wants
-/// devices it can open a terminal to, the Desktop layer only ones it can stream.
-/// The allowlist is matched against [`ProbeType::display_name`] because
-/// `sandpolis-client`, where it's declared, can't reference [`ProbeType`].
-fn device_visible(registry: &LayerRegistry, layer: &LayerName, device: &DeviceConfig) -> bool {
-    if !registry.show_probe_nodes(layer) {
-        return false;
-    }
-    let allowed = registry.probe_protocols(layer);
-    allowed.is_empty()
-        || device
-            .protocols()
-            .iter()
-            .any(|proto| allowed.contains(&proto.display_name()))
 }
 
 /// Query registered devices for a gateway.
@@ -543,16 +499,6 @@ fn start_pending_share_queries(
     queried.0.retain(|key| open.contains(key));
 }
 
-/// The set of currently selected device nodes (by id).
-///
-/// Derived from the generic [`SelectionSet`](gesso::drag::SelectionSet)
-/// by [`sync_device_selection`] rather than maintained by its own click handler —
-/// device nodes select like any other node.
-#[derive(Resource, Default)]
-pub struct DeviceSelectionSet {
-    pub selected: Vec<u64>,
-}
-
 /// A device panel's tab bar; `active` is the visible tab index.
 #[derive(Component)]
 struct DeviceTabBar {
@@ -567,7 +513,7 @@ struct DeviceTabContent {
     index: usize,
 }
 
-/// The probe layer's node panel.
+/// The probe subsystem's node panel.
 ///
 /// Expanded from a device node it shows just that device; expanded from the
 /// gateway server the devices orbit, it lists all of them.
@@ -614,7 +560,12 @@ impl NodePanel for ProbePanel {
 
         if let Some(device_id) = target.sub {
             ctx.children(|p| match device_by_id(device_id) {
-                Some(device) => build_device_section(p, theme, &device),
+                Some(device) => {
+                    build_device_section(p, theme, &device);
+                    let id = device.id;
+                    p.spawn(button(theme, "Delete probe"))
+                        .observe(move |_: On<Activate>| delete_device(id));
+                }
                 None => {
                     p.spawn(muted(
                         theme,
@@ -672,27 +623,6 @@ impl NodePanel for ProbePanel {
                 thumbnails.0.remove(&device_id);
             }
         });
-    }
-}
-
-/// Mirror the generic node selection into [`DeviceSelectionSet`], which the
-/// layer's "Delete probe" action is gated on.
-fn sync_device_selection(
-    selection: Res<gesso::drag::SelectionSet>,
-    probes: Query<&ProbeNode>,
-    mut devices: ResMut<DeviceSelectionSet>,
-) {
-    if !selection.is_changed() {
-        return;
-    }
-    let selected: Vec<u64> = selection
-        .selected_nodes
-        .iter()
-        .filter_map(|entity| probes.get(*entity).ok())
-        .map(|probe| probe.device_id)
-        .collect();
-    if devices.selected != selected {
-        devices.selected = selected;
     }
 }
 
@@ -825,7 +755,7 @@ fn build_tab_content(
         }
         ProbeType::Nfs | ProbeType::Smb => build_filesystem_tab(content, theme, device, proto),
         // Probe tabs stay descriptive; containers and virtual machines are
-        // controlled from the Health layer.
+        // controlled from the Health tab.
         ProbeType::Docker => {
             if let Some(docker) = &device.device.docker {
                 content.spawn(text(
@@ -837,7 +767,7 @@ fn build_tab_content(
             }
             content.spawn(muted(
                 theme,
-                "Manage containers in the Health layer.",
+                "Manage containers in the Health tab.",
                 theme.metrics.font_sm,
             ));
         }
@@ -852,7 +782,7 @@ fn build_tab_content(
             }
             content.spawn(muted(
                 theme,
-                "Manage virtual machines in the Health layer.",
+                "Manage virtual machines in the Health tab.",
                 theme.metrics.font_sm,
             ));
         }
@@ -871,8 +801,8 @@ fn build_tab_content(
 
 /// Build the tab for a filesystem protocol.
 ///
-/// The probe layer's job here is only to report what the device serves — its
-/// exports or shares. Browsing them is the filesystem layer's job, which reaches
+/// The probe subsystem's job here is only to report what the device serves — its
+/// exports or shares. Browsing them is the filesystem subsystem's job, which reaches
 /// the same device through [`crate::filesystem`].
 fn build_filesystem_tab(
     content: &mut ChildSpawnerCommands,
@@ -953,7 +883,7 @@ fn build_filesystem_tab(
 
     content.spawn(muted(
         theme,
-        "Browse files from the Filesystem layer.",
+        "Browse files from the Filesystem tab.",
         theme.metrics.font_sm,
     ));
 }
@@ -1360,27 +1290,11 @@ fn update_device_tabs(
     }
 }
 
-/// Delete the currently selected devices over the management stream.
-fn delete_selected_devices(commands: &mut Commands) {
-    commands.queue(|world: &mut World| {
-        let ids: Vec<u64> = world
-            .get_resource::<DeviceSelectionSet>()
-            .map(|s| s.selected.clone())
-            .unwrap_or_default();
-        if ids.is_empty() {
-            return;
-        }
-        if let Some(conn) = sandpolis_client::sync::connection() {
-            for id in ids {
-                if let Some(device) = device_by_id(id) {
-                    crate::management::delete_device(conn.clone(), device.id);
-                }
-            }
-        }
-        if let Some(mut sel) = world.get_resource_mut::<DeviceSelectionSet>() {
-            sel.selected.clear();
-        }
-    });
+/// Delete a device over the management stream.
+fn delete_device(id: crate::ProbeId) {
+    if let Some(conn) = sandpolis_client::sync::connection() {
+        crate::management::delete_device(conn, id);
+    }
 }
 
 /// State of the "register device" dialog.
@@ -1646,7 +1560,7 @@ fn open_device_subscription(mut done: Local<bool>) {
     }
 }
 
-/// The probe layer's client plugin.
+/// The probe subsystem's client plugin.
 pub struct ProbeClientPlugin;
 
 impl Plugin for ProbeClientPlugin {
@@ -1654,7 +1568,6 @@ impl Plugin for ProbeClientPlugin {
         app.init_resource::<RegisterProbeDialogState>();
         app.init_resource::<ProbeStreams>();
         app.init_resource::<ProbeThumbnails>();
-        app.init_resource::<DeviceSelectionSet>();
         app.init_resource::<QueriedShares>();
         app.init_resource::<super::link::ProbeLinkTraffic>();
         app.add_systems(
@@ -1674,31 +1587,32 @@ impl Plugin for ProbeClientPlugin {
                 update_rtsp_status.after(drive_probe_streams),
                 update_probe_node_icons,
                 update_device_tabs,
-                sync_device_selection,
                 open_device_subscription,
                 super::link::sample_link_traffic.after(drive_probe_streams),
                 super::link::hover_probe_links,
             ),
         );
-        // Must run after the generic node visibility system (which also matches
-        // device nodes) so probe-specific visibility wins.
-        app.add_systems(
-            PostUpdate,
-            (
-                update_probe_node_visibility
-                    .after(sandpolis_client::gui::layer_visuals::update_node_visibility_for_layer),
-                super::link::render_probe_links,
-            ),
-        );
-        app.register_layer_client(
-            LayerClientInfo::new(LayerName::from("Probe"), "Device monitoring probes")
+        app.add_systems(PostUpdate, super::link::render_probe_links);
+        // Lets the node panels tell which tabs a device's protocols call for.
+        app.insert_resource(ProbeProtocols(Some(Arc::new(|device_id| {
+            device_by_id(device_id)
+                .map(|device| {
+                    device
+                        .device
+                        .protocols()
+                        .iter()
+                        .map(|protocol| protocol.display_name())
+                        .collect()
+                })
+                .unwrap_or_default()
+        }))));
+        app.register_subsystem_client(
+            SubsystemClientInfo::new(LayerName::from("Probe"), "Device monitoring probes")
                 .with_panel(ProbePanel)
-                // Devices get the whole canvas: this is the layer for surveying
-                // what's registered, and the gateway servers they hang off are
-                // the Network layer's business.
-                .with_visible_instance_types(&[])
-                .showing_probe_nodes()
-                .with_toolbar_action("Register probe", "toolbar/register_probe.svg", |commands| {
+                // On a gateway server the panel lists the devices it reaches.
+                .with_instance_types(&[InstanceType::Server])
+                .on_probe_nodes()
+                .with_server_action("Register probe", "toolbar/register_probe.svg", |commands| {
                     commands.queue(|world: &mut World| {
                         if let Some(mut state) =
                             world.get_resource_mut::<RegisterProbeDialogState>()
@@ -1706,17 +1620,7 @@ impl Plugin for ProbeClientPlugin {
                             state.show = true;
                         }
                     });
-                })
-                .with_toolbar_action_gated(
-                    "Delete probe",
-                    "toolbar/delete_probe.svg",
-                    delete_selected_devices,
-                    |world: &World| {
-                        world
-                            .get_resource::<DeviceSelectionSet>()
-                            .is_some_and(|s| !s.selected.is_empty())
-                    },
-                ),
+                }),
         );
     }
 }

@@ -1,6 +1,6 @@
-//! GUI components for the Desktop layer.
+//! GUI components for the Desktop subsystem.
 //!
-//! Provides the desktop-viewer node panel and the layer's client plugin.
+//! Provides the desktop-viewer node panel and the subsystem's client plugin.
 //!
 //! The panel wires the full client-side stream pipeline. As soon as it expands
 //! it opens a relayed stream to the agent with [`sandpolis_client::sync`]'s
@@ -23,7 +23,7 @@ use gesso::ui::node_panel::{NodePanel, PanelCtx, PanelTarget};
 use gesso::ui::theme::Role;
 use gesso::ui::widgets::{button, heading, row, text};
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::network::stream::StreamMessage;
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 use std::collections::{HashMap, HashSet};
@@ -87,7 +87,7 @@ struct DesktopStatusText {
     target: PanelTarget,
 }
 
-/// The desktop layer's node panel (remote desktop viewer).
+/// The desktop subsystem's node panel (remote desktop viewer).
 pub struct DesktopPanel;
 
 impl NodePanel for DesktopPanel {
@@ -324,7 +324,7 @@ enum StreamStart {
     /// session comes up asynchronously after startup, so a panel expanded in
     /// the first second of a run lands here.
     NotReady,
-    /// Nothing this layer can stream, now or later.
+    /// Nothing this subsystem can stream, now or later.
     Unsupported,
 }
 
@@ -752,7 +752,7 @@ fn forward_desktop_input(
     }
 }
 
-/// The desktop layer's client plugin.
+/// The desktop subsystem's client plugin.
 pub struct DesktopClientPlugin;
 
 impl Plugin for DesktopClientPlugin {
@@ -769,18 +769,15 @@ impl Plugin for DesktopClientPlugin {
                 )
                     .chain(),
             )
-            .register_layer_client(
-                LayerClientInfo::new(
+            .register_subsystem_client(
+                SubsystemClientInfo::new(
                     LayerName::from("Desktop"),
                     "Remote desktop viewing and control",
                 )
                 .with_panel(DesktopPanel)
-                .with_visible_instance_types(&[InstanceType::Agent])
-                // TODO: pick per desktop environment once agents report one
-                .with_node_icon(|_| "desktop/generic.svg")
-                // VNC probes stream just like agents do; RDP ones are shown but
-                // open a placeholder until there's a backend for them.
-                .showing_probe_nodes_for(&["VNC", "RDP"]),
+                .with_instance_types(&[InstanceType::Agent])
+                // VNC probes stream just like agents do.
+                .on_probe_nodes_for(&["VNC", "RDP"]),
             );
     }
 }

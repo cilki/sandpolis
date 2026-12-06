@@ -1,13 +1,11 @@
-//! Debug "Instance" layer.
+//! Debug "Instance" tab.
 //!
-//! A diagnostic layer that shows every instance/node regardless of type (no
-//! per-type visibility filtering), so duplicate or phantom nodes are all
-//! visible at once. Its node panel shows metadata about the node only: the
-//! instance id, its type, whether it is the local instance, the cluster
-//! id, OS info, and every `ConnectionData` row that references it (the
+//! A diagnostic tab on every instance node. It shows metadata about the node
+//! only: the instance id, its type, whether it is the local instance, the
+//! cluster id, OS info, and every `ConnectionData` row that references it (the
 //! connection ids, sockets, timestamps and byte counters).
 //!
-//! The layer's toolbar exposes a "View database" action that opens the generic
+//! It also contributes a "View database" server action that opens the generic
 //! database browser (see [`crate::gui::database_browser`]).
 
 use crate::gui::node_panel::PanelTargetExt;
@@ -20,9 +18,9 @@ use gesso::ui::widgets::{heading, text};
 use sandpolis_instance::network::NetworkManager;
 use sandpolis_instance::{InstanceId, InstanceManager};
 
-/// The debug Instance layer's node panel.
+/// The debug Instance tab's node panel.
 ///
-/// Holds clones of the layers it reads (the [`NodePanel`] build methods do not
+/// Holds clones of the managers it reads (the [`NodePanel`] build methods do not
 /// receive resources), matching how other panels carry their own data handles.
 pub struct InstancePanel {
     pub network: NetworkManager,
@@ -156,7 +154,7 @@ fn describe_connections(network: &NetworkManager, instance: InstanceId) -> Strin
     }
 }
 
-/// Toolbar callback for the Instance layer's "View database" action.
+/// Callback for the Instance subsystem's "View database" server action.
 pub fn open_database_browser(commands: &mut Commands) {
     crate::gui::database_browser::open(commands);
 }

@@ -1,9 +1,8 @@
-/// Network layer example demonstrating:
+/// Network example demonstrating:
 /// - Network topology edges between nodes
 /// - Edge labels showing latency and throughput
-/// - Color-coded nodes based on connection quality
 /// - Network activity lines showing traffic flow
-/// - Server/agent icon differentiation
+/// - Server/agent icon differentiation in node panels
 use anyhow::Result;
 use sandpolis::{InstanceState, MODELS, RuntimeOptions};
 use sandpolis_instance::database::{DatabaseManager, WriteAuthority, config::DatabaseConfig};
@@ -29,8 +28,7 @@ async fn main() -> Result<()> {
     // TODO: Populate test data with:
     // - Network topology (server connected to multiple agents)
     // - Latency and throughput stats for each connection
-    // - Varying connection qualities (green/yellow/red nodes)
 
-    // Run the GUI (will start on Desktop layer, press to cycle to Network layer)
+    // Run the GUI (expand a node's panel and pick the Network tab)
     sandpolis::client::gui::main(options, state).await
 }

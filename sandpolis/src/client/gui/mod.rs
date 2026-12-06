@@ -10,43 +10,28 @@ use bevy::{
     ecs::schedule::IntoScheduleConfigs,
     prelude::{
         App, AssetServer, AudioSink, Commands, DefaultPlugins, Entity, MessageReader,
-        MonitorSelection, PostUpdate, Query, Res, ResMut, Startup, Timer, TimerMode, Update, Vec3,
-        Window, WindowPlugin, default, info,
+        MonitorSelection, PostUpdate, Query, Res, ResMut, Startup, Update, Vec3, Window,
+        WindowPlugin, default, info,
     },
     window::{AppLifecycle, WindowMode},
 };
 use gesso::GessoPlugins;
 use gesso::assets::EmbeddedDirReader;
-use gesso::link::render_links;
-use gesso::node::scale_node_svgs;
 use gesso::node_effects::update_offline_visuals;
 use gesso::terrain::rebuild_terrains;
 use gesso::ui::icon::IconCache;
 use sandpolis_client::gui::instance_layer::{InstancePanel, open_database_browser};
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, LayerRegistry, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::{InstanceType, LayerName};
 
 // Import GUI types from sandpolis-client submodules
 use sandpolis_client::gui::activity::{
-    cleanup_layer_activity_lines, despawn_completed_activity_lines, spawn_network_activity_lines,
-    spawn_transfer_activity_lines,
+    despawn_completed_activity_lines, spawn_network_activity_lines, spawn_transfer_activity_lines,
 };
-use sandpolis_client::gui::core_toolbar::CoreLayerToolbarPlugin;
-use sandpolis_client::gui::edges::{update_edge_visibility, update_edges_for_layer};
+use sandpolis_client::gui::core_subsystems::CoreSubsystemsPlugin;
+use sandpolis_client::gui::edges::{NetworkEdgesDirty, update_network_edges};
 use sandpolis_client::gui::input::{
-    CurrentLayer, HelpScreenState, LayerChangeTimer, LoginDialogState, manage_help_panel,
-    toggle_help,
-};
-use sandpolis_client::gui::layer_picker::{
-    LayerPickerState, focus_layer_search, handle_layer_picker_toggle, layer_picker_keys,
-    manage_layer_picker, rebuild_layer_rows, sync_layer_search,
-};
-use sandpolis_client::gui::layer_toolbar::{rebuild_layer_toolbar, update_toolbar_button_enabled};
-use sandpolis_client::gui::layer_ui::{
-    LayerIndicatorState, spawn_layer_indicator, update_layer_indicator,
-};
-use sandpolis_client::gui::layer_visuals::{
-    update_node_colors_for_layer, update_node_svgs_for_layer, update_node_visibility_for_layer,
+    HelpScreenState, LoginDialogState, manage_help_panel, toggle_help,
 };
 use sandpolis_client::gui::listeners::{
     DatabaseUpdate, DatabaseUpdateChannel, DatabaseUpdateSender, setup_all_listeners,
@@ -58,7 +43,7 @@ use sandpolis_client::gui::login::{
 };
 use sandpolis_client::gui::node::{NodeEntity, spawn_node};
 use sandpolis_client::gui::node_effects::update_offline_markers;
-use sandpolis_client::gui::node_panel::LayerPanelPlugin;
+use sandpolis_client::gui::node_panel::NodePanelsPlugin;
 use sandpolis_client::gui::node_picker::{
     NodePickerState, focus_node_search, handle_node_picker_toggle, manage_node_picker,
     node_picker_keys, rebuild_node_rows, sync_node_search,
@@ -144,26 +129,22 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     // layout, links, terrains, the minimap, node effects, the node panel host,
     // and the UI toolkit everything below is built from.
     .add_plugins(GessoPlugins)
-    // What goes in the node panels: the current layer's panel.
-    .add_plugins(LayerPanelPlugin)
-    .add_plugins(CoreLayerToolbarPlugin {
+    // What goes in the node panels: a tab per subsystem.
+    .add_plugins(NodePanelsPlugin)
+    .add_plugins(CoreSubsystemsPlugin {
         network: state.network.clone(),
     })
     // Notification toasts. Adding this is also what tells the notification
     // watcher a GUI exists, so notifications raised while the window has focus
     // land here instead of going to the OS.
     .add_plugins(sandpolis_client::gui::toast::ToastPlugin)
-    .init_resource::<LayerRegistry>()
-    .insert_resource(CurrentLayer(LayerName::from("Desktop")))
-    .insert_resource(LayerChangeTimer(Timer::from_seconds(3.0, TimerMode::Once)))
-    .insert_resource(LayerIndicatorState::default())
+    .init_resource::<NetworkEdgesDirty>()
     .insert_resource(DatabaseUpdateChannel {
         receiver: db_update_rx,
     })
     .insert_resource(DatabaseUpdateSender {
         sender: db_update_tx.clone(),
     })
-    .insert_resource(LayerPickerState::default())
     .insert_resource(NodePickerState::default())
     .insert_resource(HelpScreenState::default())
     .insert_resource(LoginDialogState::default())
@@ -180,20 +161,10 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     .insert_resource(options)
     .insert_resource(TerrainConfig::default())
     .add_systems(Startup, setup)
-    // Native bevy_ui chrome (migrated off egui).
-    .add_systems(Startup, spawn_layer_indicator)
-    .add_systems(Update, update_layer_indicator)
     .add_systems(
         Update,
         (
             (
-                manage_layer_picker,
-                focus_layer_search,
-                sync_layer_search,
-                rebuild_layer_rows,
-                rebuild_layer_toolbar,
-                update_toolbar_button_enabled,
-                layer_picker_keys,
                 manage_node_picker,
                 focus_node_search,
                 sync_node_search,
@@ -218,7 +189,6 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     .add_systems(
         Update,
         (
-            handle_layer_picker_toggle,
             handle_node_picker_toggle,
             handle_theme_picker_toggle,
             handle_lifetime,
@@ -245,15 +215,8 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     .add_systems(
         PostUpdate,
         (
-            // Edge systems. gesso draws the links; which of them are on screen
-            // is decided here, before it does.
-            update_edges_for_layer,
-            update_edge_visibility.before(render_links),
-            // Layer visuals. gesso's node SVG scaling MUST run after
-            // update_node_svgs_for_layer.
-            update_node_svgs_for_layer.before(scale_node_svgs),
-            update_node_colors_for_layer,
-            update_node_visibility_for_layer,
+            // Edge systems. gesso draws the links.
+            update_network_edges,
             // Terrain membership has to be settled before gesso rebuilds the
             // terrains from it
             sync_terrain_levels.before(rebuild_terrains),
@@ -269,7 +232,6 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
             spawn_transfer_activity_lines,
             spawn_network_activity_lines,
             despawn_completed_activity_lines,
-            cleanup_layer_activity_lines,
         ),
     );
 
@@ -278,10 +240,9 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
         .resource_mut::<IconCache>()
         .add_dir(sandpolis_client::gui::assets::dir());
 
-    // Per-layer client plugins (controllers, node visibility, probe systems).
-    // These replace the old `inventory`-collected `LayerGuiExtension`s.
-    // The agent subsystem has no `` feature: it ships with every build, and
-    // this is what registers its deploy dialog.
+    // Per-subsystem client plugins (node panel tabs, server actions, probe
+    // systems). The agent subsystem has no feature: it ships with every build,
+    // and this is what registers its deploy dialog.
     app.add_plugins(sandpolis_agent::client::gui::AgentClientPlugin);
     #[cfg(feature = "inventory")]
     app.add_plugins(sandpolis_inventory::client::gui::InventoryClientPlugin);
@@ -303,12 +264,12 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     #[cfg(feature = "account")]
     app.add_plugins(sandpolis_account::client::gui::AccountClientPlugin);
 
-    // Debug "Instance" layer: shows every node regardless of type, with a
-    // node panel that surfaces that node's identity and connection rows.
-    // The controller carries its own manager handles (build() gets no resources).
-    app.register_layer_client(
-        LayerClientInfo::new(LayerName::from("Instance"), "All instances (debug)")
-            .with_visible_instance_types(&[
+    // Debug "Instance" tab on every instance node, surfacing that node's
+    // identity and connection rows. The panel carries its own manager handles
+    // (build() gets no resources).
+    app.register_subsystem_client(
+        SubsystemClientInfo::new(LayerName::from("Instance"), "Instance details (debug)")
+            .with_instance_types(&[
                 InstanceType::Server,
                 InstanceType::Agent,
                 InstanceType::Client,
@@ -317,7 +278,7 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
                 network: state.network.clone(),
                 instance: state.instance.clone(),
             })
-            .with_toolbar_action("View database", "toolbar/database.svg", |commands| {
+            .with_server_action("View database", "toolbar/database.svg", |commands| {
                 open_database_browser(commands)
             }),
     );
@@ -362,6 +323,7 @@ fn process_database_updates(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
     mut terrain_members_dirty: ResMut<TerrainMembersDirty>,
+    mut network_edges_dirty: ResMut<NetworkEdgesDirty>,
     node_query: Query<(Entity, &NodeEntity)>,
 ) {
     // Nodes spawned via `commands` in this pass aren't visible to `node_query`
@@ -405,7 +367,8 @@ fn process_database_updates(
                 }
             }
             DatabaseUpdate::NetworkTopologyChanged => {
-                // Edges will be rebuilt by update_edges_for_layer system
+                // update_network_edges rebuilds them on the next pass.
+                network_edges_dirty.0 = true;
             }
             DatabaseUpdate::DomainsChanged => {
                 // Every node's membership is re-resolved by

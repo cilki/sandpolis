@@ -1,4 +1,5 @@
-//! The Agent layer's client: its toolbar button and the deploy dialog behind it.
+//! The Agent subsystem's client: its server action and the deploy dialog behind
+//! it.
 //!
 //! Deployment is driven from here but performed by the server (see
 //! [`crate::deploy`]), so this module's job is to collect connection details and
@@ -22,14 +23,14 @@ use gesso::ui::panel::modal_scrim;
 use gesso::ui::text_input::text_input;
 use gesso::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
 use gesso::ui::widgets::{button, heading, muted, text};
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
+use sandpolis_instance::LayerName;
 use sandpolis_instance::network::stream::StreamMessage;
 use sandpolis_instance::notification::{Notification, notify};
-use sandpolis_instance::{InstanceType, LayerName};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::warn;
 
-/// Registers the Agent layer's client and the deploy dialog.
+/// Registers the Agent subsystem's client and the deploy dialog.
 pub struct AgentClientPlugin;
 
 impl Plugin for AgentClientPlugin {
@@ -46,13 +47,12 @@ impl Plugin for AgentClientPlugin {
                     animate_deploy_progress,
                 ),
             )
-            .register_layer_client(
-                LayerClientInfo::new(
+            .register_subsystem_client(
+                SubsystemClientInfo::new(
                     LayerName::from("Agent"),
                     "Managed instances running the agent",
                 )
-                .with_visible_instance_types(&[InstanceType::Agent])
-                .with_toolbar_action("Deploy agent", "toolbar/add_agent.svg", |commands| {
+                .with_server_action("Deploy agent", "toolbar/add_agent.svg", |commands| {
                     commands.queue(|world: &mut World| {
                         if let Some(mut state) = world.get_resource_mut::<DeployDialogState>() {
                             state.open();

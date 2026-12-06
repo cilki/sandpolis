@@ -1,4 +1,4 @@
-//! GUI components for the Health layer.
+//! GUI components for the Health subsystem.
 //!
 //! Surfaces systemd unit status through a node panel and client plugin.
 
@@ -11,10 +11,10 @@ use gesso::ui::table::{TableData, TableRow, bind_table, table};
 use gesso::ui::theme::Role;
 use gesso::ui::widgets::{heading, text};
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::{InstanceType, LayerName};
 
-/// The health layer's node panel (service status).
+/// The health subsystem's node panel (service status).
 pub struct HealthPanel;
 
 impl NodePanel for HealthPanel {
@@ -490,7 +490,7 @@ mod probe {
     }
 }
 
-/// The health layer's client plugin.
+/// The health subsystem's client plugin.
 pub struct HealthClientPlugin;
 
 impl Plugin for HealthClientPlugin {
@@ -507,16 +507,15 @@ impl Plugin for HealthClientPlugin {
             );
         }
 
-        let info = LayerClientInfo::new(LayerName::from("Health"), "Service and host health")
+        let info = SubsystemClientInfo::new(LayerName::from("Health"), "Service and host health")
             .with_panel(HealthPanel)
-            .with_visible_instance_types(&[InstanceType::Agent])
+            .with_instance_types(&[InstanceType::Agent])
             .with_services();
 
         // Docker and libvirt probes are controllable here just like agents.
-        // Devices that expose nothing this layer can drive stay hidden.
         #[cfg(feature = "probe")]
-        let info = info.showing_probe_nodes_for(&["Docker", "libvirt"]);
+        let info = info.on_probe_nodes_for(&["Docker", "libvirt"]);
 
-        app.register_layer_client(info);
+        app.register_subsystem_client(info);
     }
 }

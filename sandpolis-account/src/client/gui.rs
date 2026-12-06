@@ -1,14 +1,14 @@
-//! GUI components for the Account layer.
+//! GUI components for the Account subsystem.
 //!
 //! One graph node per account, with lines drawn along every [`AccountLinkData`]
-//! the server derived. Accounts are created from the layer toolbar and travel to
-//! the server over the management stream; they come back through the database
-//! sync subscription opened by [`open_account_subscription`].
+//! the server derived. Accounts are created from a server node's actions tab
+//! and travel to the server over the management stream; they come back through
+//! the database sync subscription opened by [`open_account_subscription`].
 //!
 //! Account nodes deliberately carry no `NodeEntity`, because they aren't
 //! instances. That keeps them out of every generic node system (layout,
-//! selection, minimap, previews, layer visuals) at the cost of this module
-//! owning its own layout and visibility.
+//! selection, minimap, previews) at the cost of this module owning its own
+//! layout.
 
 use bevy::image::Image;
 use bevy::input_focus::{FocusCause, InputFocus};
@@ -27,16 +27,15 @@ use gesso::ui::panel::modal_scrim;
 use gesso::ui::text_input::text_input;
 use gesso::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
 use gesso::ui::widgets::{button, heading, muted, text};
-use sandpolis_client::gui::input::CurrentLayer;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::LayerName;
 use std::collections::{HashMap, HashSet};
 use tracing::warn;
 
 use crate::{AccountId, AccountLinkType};
 
-/// The layer this plugin implements.
-const LAYER: &str = "Account";
+/// The subsystem this plugin implements.
+const SUBSYSTEM: &str = "Account";
 
 /// Visual diameter of an account node.
 const ACCOUNT_NODE_DIAMETER: f32 = 64.0;
@@ -64,8 +63,8 @@ pub struct AccountNode {
     pub identity: String,
 }
 
-/// Marker for an account node's SVG child, so the generic `NodeSvg` scaling and
-/// layer-visual systems leave it alone.
+/// Marker for an account node's SVG child, so the generic `NodeSvg` scaling
+/// leaves it alone.
 #[derive(Component)]
 pub struct AccountNodeSvg;
 
@@ -133,22 +132,18 @@ const POLL_INTERVAL: f32 = 0.25;
 /// each poll materializes every favicon's image bytes.
 const FAVICON_POLL_INTERVAL: f32 = 2.0;
 
-/// Whether a polling system should re-read the database this frame. Polling only
-/// happens while the Account layer is active.
-fn should_poll(
-    current_layer: &Res<CurrentLayer>,
-    time: &Time,
-    elapsed: &mut f32,
-    interval: f32,
-) -> bool {
-    if current_layer.name() != LAYER {
+/// Whether a polling system should re-read the database this frame. The first
+/// frame always polls, so accounts are on the canvas from the start.
+fn should_poll(time: &Time, elapsed: &mut Option<f32>, interval: f32) -> bool {
+    let Some(since) = elapsed else {
+        *elapsed = Some(0.0);
+        return true;
+    };
+    *since += time.delta_secs();
+    if *since < interval {
         return false;
     }
-    *elapsed += time.delta_secs();
-    if *elapsed < interval && !current_layer.is_changed() {
-        return false;
-    }
-    *elapsed = 0.0;
+    *since = 0.0;
     true
 }
 
@@ -207,13 +202,12 @@ fn terrain_member(domain: &str) -> TerrainMember {
 /// there's something to store, so the poll doesn't mark [`FaviconTextures`] (and
 /// with it every downstream `is_changed()` guard) dirty on every sweep.
 fn update_favicon_textures(
-    current_layer: Res<CurrentLayer>,
     time: Res<Time>,
-    mut elapsed: Local<f32>,
+    mut elapsed: Local<Option<f32>>,
     mut images: ResMut<Assets<Image>>,
     mut textures: ResMut<FaviconTextures>,
 ) {
-    if !should_poll(&current_layer, &time, &mut elapsed, FAVICON_POLL_INTERVAL) {
+    if !should_poll(&time, &mut elapsed, FAVICON_POLL_INTERVAL) {
         return;
     }
 
@@ -343,13 +337,12 @@ fn update_account_node_icons(
 fn update_account_nodes(
     mut commands: Commands,
     asset_server: Res<AssetServer>,
-    current_layer: Res<CurrentLayer>,
     textures: Res<FaviconTextures>,
     time: Res<Time>,
-    mut elapsed: Local<f32>,
+    mut elapsed: Local<Option<f32>>,
     mut existing: Query<(Entity, &mut AccountNode)>,
 ) {
-    if !should_poll(&current_layer, &time, &mut elapsed, POLL_INTERVAL) {
+    if !should_poll(&time, &mut elapsed, POLL_INTERVAL) {
         return;
     }
 
@@ -416,8 +409,6 @@ fn update_account_nodes(
                 },
                 restitution: Restitution::coefficient(0.7),
                 transform: Transform::from_xyz(radius * angle.cos(), radius * angle.sin(), 0.0),
-                // Polling only runs while this layer is active, so a new node is
-                // always immediately visible.
                 visibility: Visibility::Inherited,
             })
             .id();
@@ -467,13 +458,12 @@ fn scale_account_node_svgs(
 /// Spawn/despawn `AccountLink` entities to match the synced link rows.
 fn update_account_links(
     mut commands: Commands,
-    current_layer: Res<CurrentLayer>,
     time: Res<Time>,
-    mut elapsed: Local<f32>,
+    mut elapsed: Local<Option<f32>>,
     existing: Query<(Entity, &AccountLink)>,
     mut cached: Local<Vec<(AccountId, AccountId, AccountLinkType)>>,
 ) {
-    if !should_poll(&current_layer, &time, &mut elapsed, POLL_INTERVAL) {
+    if !should_poll(&time, &mut elapsed, POLL_INTERVAL) {
         return;
     }
 
@@ -524,14 +514,9 @@ fn link_color(kind: &AccountLinkType) -> Color {
 /// Draw account links as gizmo lines, like the instance-graph edges.
 fn render_account_links(
     mut gizmos: Gizmos,
-    current_layer: Res<CurrentLayer>,
     links: Query<&AccountLink>,
     nodes: Query<(&Transform, &AccountNode)>,
 ) {
-    if current_layer.name() != LAYER {
-        return;
-    }
-
     let positions: HashMap<AccountId, Vec2> = nodes
         .iter()
         .map(|(transform, node)| (node.account_id, transform.translation.truncate()))
@@ -613,25 +598,7 @@ fn apply_account_layout(
     }
 }
 
-/// Show account nodes only while the Account layer is active.
-fn update_account_node_visibility(
-    current_layer: Res<CurrentLayer>,
-    mut nodes: Query<&mut Visibility, With<AccountNode>>,
-) {
-    if !current_layer.is_changed() {
-        return;
-    }
-    let visible = current_layer.name() == LAYER;
-    for mut visibility in nodes.iter_mut() {
-        *visibility = if visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-
-/// The account layer's node panel.
+/// The account subsystem's node panel.
 ///
 /// Account nodes have no `InstanceId`, so their whole target is the account id
 /// in their `SubNode`; everything shown here is looked up from that.
@@ -927,7 +894,7 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// The account layer's client plugin.
+/// The account subsystem's client plugin.
 pub struct AccountClientPlugin;
 
 impl Plugin for AccountClientPlugin {
@@ -953,40 +920,23 @@ impl Plugin for AccountClientPlugin {
                 update_add_account_error,
             ),
         );
-        app.add_systems(
-            PostUpdate,
-            (
-                render_account_links,
-                // Must run after the generic visibility system, which also runs
-                // on layer change and would otherwise fight over these nodes,
-                // and before terrain reads visibility to decide which regions
-                // still have members.
-                update_account_node_visibility
-                    .after(sandpolis_client::gui::layer_visuals::update_node_visibility_for_layer)
-                    .before(gesso::terrain::update_terrain_bounds),
-            ),
-        );
-        app.register_layer_client(
-            LayerClientInfo::new(
-                LayerName::from(LAYER),
+        app.add_systems(PostUpdate, render_account_links);
+        app.register_subsystem_client(
+            SubsystemClientInfo::new(
+                LayerName::from(SUBSYSTEM),
                 "Online accounts and their relationships",
             )
             .with_panel(AccountPanel)
-            // Accounts get the whole canvas; instance nodes are hidden.
-            .with_visible_instance_types(&[])
-            .with_toolbar_action(
-                "Add account",
-                "toolbar/add_account.svg",
-                |commands| {
-                    commands.queue(|world: &mut World| {
-                        if let Some(mut state) = world.get_resource_mut::<AddAccountDialogState>() {
-                            state.show = true;
-                        }
-                    });
-                },
-            )
+            .with_instance_types(&[])
+            .on_account_nodes()
+            .with_server_action("Add account", "toolbar/add_account.svg", |commands| {
+                commands.queue(|world: &mut World| {
+                    if let Some(mut state) = world.get_resource_mut::<AddAccountDialogState>() {
+                        state.show = true;
+                    }
+                });
+            })
             .with_services(),
         );
     }
 }
-

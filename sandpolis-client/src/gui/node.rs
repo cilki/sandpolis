@@ -38,13 +38,11 @@ pub fn spawn_node(
     asset_server: &AssetServer,
     commands: &mut Commands,
     instance_id: InstanceId,
-    _os_type: os_info::Type,
+    os_type: os_info::Type,
     _is_server: bool,
     position: Option<Vec3>,
 ) {
-    // Start with a placeholder/default SVG that will be replaced by layer system
-    // This ensures the correct SVG is loaded based on the current layer
-    let svg_path = "network/agent.svg".to_string();
+    let svg_path = get_os_image(os_type).to_string();
 
     // Spawn parent node with physics components
     let node_entity = commands

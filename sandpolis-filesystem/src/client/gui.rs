@@ -1,6 +1,6 @@
-//! GUI components for the Filesystem layer.
+//! GUI components for the Filesystem subsystem.
 //!
-//! Provides the file-browser node panel and the layer's client plugin.
+//! Provides the file-browser node panel and the subsystem's client plugin.
 //!
 //! An agent and a probe device are reached in completely different ways — the
 //! agent over a live [`FsSessionStream`](crate::session), the device through
@@ -21,9 +21,8 @@ use gesso::ui::theme::{Role, Theme};
 #[cfg(feature = "probe")]
 use gesso::ui::widgets::muted;
 use gesso::ui::widgets::{button, heading, row, text};
-use sandpolis_client::gui::layer_visuals::utilization_tint;
 use sandpolis_client::gui::node_panel::PanelTargetExt;
-use sandpolis_client::gui::ui::layer::{LayerClientInfo, RegisterLayerClient};
+use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -68,7 +67,7 @@ struct BrowseView {
     error: Option<String>,
 }
 
-/// Something this layer's panel can browse.
+/// Something this subsystem's panel can browse.
 ///
 /// A target is a key — an agent's id, or a device id and the protocol to reach
 /// it by — rather than a handle, because the bound labels and gauges capture it
@@ -264,7 +263,7 @@ fn manage_browsers<B: Browse>(
     });
 }
 
-/// The filesystem layer's node panel (file browser).
+/// The filesystem subsystem's node panel (file browser).
 pub struct FilesystemPanel;
 
 impl NodePanel for FilesystemPanel {
@@ -355,7 +354,7 @@ mod agent {
     }
 
     /// The transfer buttons, which only an agent panel offers (and which the
-    /// layer's roadmap still owes an implementation).
+    /// subsystem's roadmap still owes an implementation).
     pub(super) fn transfers(
         instance: InstanceId,
     ) -> impl FnOnce(&mut ChildSpawnerCommands, &Theme) {
@@ -398,7 +397,7 @@ mod probe {
     impl Device {
         /// The device behind a node's sub id, reached by its first filesystem
         /// protocol since a device rarely exports the same tree over two. `None`
-        /// for a device that exports none, which this layer can't browse.
+        /// for a device that exports none, which this subsystem can't browse.
         pub(super) fn resolve(device_id: u64) -> Option<Self> {
             let protocol = sandpolis_probe::REGISTERED_DEVICES
                 .read()
@@ -454,19 +453,7 @@ mod probe {
     }
 }
 
-/// Tint a node by its disk usage while the Filesystem layer is active.
-///
-/// The layer keeps its OS icon: what distinguishes a node here is how full it
-/// is, not what it runs. Only browsed agents have usage data; the rest stay
-/// untinted.
-fn node_tint(id: InstanceId) -> Color {
-    match crate::session::client::view(id).and_then(|view| view.usage) {
-        Some(usage) => utilization_tint(usage.used, usage.total),
-        None => Color::WHITE,
-    }
-}
-
-/// The filesystem layer's client plugin.
+/// The filesystem subsystem's client plugin.
 pub struct FilesystemClientPlugin;
 
 impl Plugin for FilesystemClientPlugin {
@@ -480,19 +467,17 @@ impl Plugin for FilesystemClientPlugin {
             app.add_systems(Update, manage_browsers::<probe::Device>);
         }
 
-        let info = LayerClientInfo::new(
+        let info = SubsystemClientInfo::new(
             LayerName::from("Filesystem"),
             "Browse and manage remote filesystems",
         )
         .with_panel(FilesystemPanel)
-        .with_visible_instance_types(&[InstanceType::Agent])
-        .with_node_tint(node_tint);
+        .with_instance_types(&[InstanceType::Agent]);
 
-        // NFS and SMB probes are browsable here just like agents. Devices that
-        // expose nothing this layer can drive stay hidden.
+        // NFS and SMB probes are browsable here just like agents.
         #[cfg(feature = "probe")]
-        let info = info.showing_probe_nodes_for(&["NFS", "SMB"]);
+        let info = info.on_probe_nodes_for(&["NFS", "SMB"]);
 
-        app.register_layer_client(info);
+        app.register_subsystem_client(info);
     }
 }

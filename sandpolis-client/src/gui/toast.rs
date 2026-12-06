@@ -1,10 +1,10 @@
 //! In-app notification toasts.
 //!
-//! A stack in the top-right corner — away from the layer indicator and toolbar,
-//! which own the bottom-right — where each toast fades out and disappears on its
-//! own. They are the foreground half of notification delivery; when the window
-//! doesn't have focus, `sandpolis_client::notification` sends the same
-//! notification to the operating system instead.
+//! A stack in the top-right corner, away from the minimap in the bottom-right,
+//! where each toast fades out and disappears on its own. They are the
+//! foreground half of notification delivery; when the window doesn't have
+//! focus, `sandpolis_client::notification` sends the same notification to the
+//! operating system instead.
 //!
 //! Toasts never take input. They are `Pickable::IGNORE` and carry neither
 //! [`BlocksWorldInput`](gesso::ui::gating::BlocksWorldInput) nor

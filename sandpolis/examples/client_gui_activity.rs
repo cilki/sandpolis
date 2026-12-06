@@ -27,12 +27,11 @@ async fn main() -> Result<()> {
 
     // TODO: Populate test data with:
     // - Multiple instances connected in a network
-    // - Active file transfers for Filesystem layer
-    // - Network connections for Network layer activity
+    // - Active file transfers
+    // - Network connections for network traffic activity
     // - Simulated ongoing transfers to show animations
 
-    // Run the GUI
-    // Switch to Filesystem layer (F key) to see file transfer activity lines
-    // Switch to Network layer to see network traffic activity lines
+    // Run the GUI. File transfer and network traffic activity lines are drawn
+    // together.
     sandpolis::client::gui::main(options, state).await
 }

@@ -1,8 +1,8 @@
-//! Diagnostics for a layer's background services.
+//! Diagnostics for a subsystem's background services.
 //!
-//! Opened from the layer toolbar (see
-//! [`LayerClientInfo::with_services`](super::ui::layer::LayerClientInfo::with_services)),
-//! this lists the services the active layer registered — across the server and
+//! Opened from a server node's actions tab (see
+//! [`SubsystemClientInfo::with_services`](super::ui::subsystem::SubsystemClientInfo::with_services)),
+//! this lists the services the subsystem registered — across the server and
 //! every connected agent — with their schedule, run counts, and last error, and
 //! lets each one be switched on or off or prodded into running now.
 //!
@@ -70,9 +70,9 @@ impl PanelState {
     }
 }
 
-/// Whether `layer` has any services, for gating its toolbar button.
+/// Whether `layer` has any services, for gating its services action.
 ///
-/// Cached because the toolbar evaluates every button's gate every frame.
+/// Cached because the actions tab evaluates every button's gate every frame.
 pub fn has_services(layer: &LayerName) -> bool {
     static CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 
@@ -93,8 +93,8 @@ pub fn has_services(layer: &LayerName) -> bool {
 
 /// Open the services panel for `layer`, replacing one showing another layer.
 pub fn open(layer: LayerName, commands: &mut Commands) {
-    // The toolbar callback only carries `Commands`, so reach the `Theme` and
-    // window size through a world command (same pattern as the toolbar itself).
+    // The action callback only carries `Commands`, so reach the `Theme` and
+    // window size through a world command (same pattern as the actions tab itself).
     commands.queue(move |world: &mut World| {
         let existing: Vec<(Entity, LayerName)> = world
             .query::<(Entity, &ServicesPanel)>()
@@ -105,7 +105,7 @@ pub fn open(layer: LayerName, commands: &mut Commands) {
             if open_layer == layer {
                 return;
             }
-            // Switching layers with the panel open: replace it rather than
+            // Opening another subsystem's services: replace the panel rather than
             // stacking a second one.
             world.entity_mut(entity).despawn();
         }

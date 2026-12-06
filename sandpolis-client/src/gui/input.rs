@@ -1,5 +1,5 @@
-//! Client-wide UI state (the current layer, the login dialog) and the help
-//! screen. Camera input lives in `gesso::input`.
+//! Client-wide UI state (the login dialog) and the help screen. Camera input
+//! lives in `gesso::input`.
 
 use bevy::prelude::*;
 use bevy_ui_widgets::Activate;
@@ -7,20 +7,6 @@ use gesso::ui::gating::{BlocksWorldInput, ModalRoot, UiPointerState};
 use gesso::ui::scene::{button, text_line};
 use gesso::ui::theme::{Role, Theme, ThemedBg, ThemedBorder};
 use gesso::ui::z;
-use sandpolis_instance::LayerName;
-
-/// Only one layer can be selected at a time.
-#[derive(Resource, Deref, DerefMut, Debug)]
-pub struct CurrentLayer(pub LayerName);
-
-impl Default for CurrentLayer {
-    fn default() -> Self {
-        Self(LayerName::from("Network"))
-    }
-}
-
-#[derive(Resource, Deref, DerefMut)]
-pub struct LayerChangeTimer(pub Timer);
 
 #[derive(Resource, Default)]
 pub struct HelpScreenState {
@@ -94,8 +80,8 @@ pub fn manage_help_panel(
         "P  -  Toggle node panels",
         "F3  -  Diagnostics overlay",
         "H  -  This help",
-        "Click layer indicator  -  Switch layers",
         "Click a node  -  Expand its panel",
+        "Click a panel tab  -  Switch what it shows",
         "Ctrl-click  -  Select several nodes",
     ];
 
