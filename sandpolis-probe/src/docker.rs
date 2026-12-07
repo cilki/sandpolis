@@ -101,7 +101,10 @@ impl DockerEngine {
         self.docker
             .start_container(id, None::<StartContainerOptions>)
             .await
-            .with_context(|| format!("failed to start container {id}"))
+            .with_context(|| format!("failed to start container {id}"))?;
+        // bollard 0.22 tells "started" apart from "already running" (304);
+        // either way the container ends up running.
+        Ok(())
     }
 
     pub async fn stop(&self, id: &str) -> Result<()> {
@@ -115,7 +118,8 @@ impl DockerEngine {
                 ),
             )
             .await
-            .with_context(|| format!("failed to stop container {id}"))
+            .with_context(|| format!("failed to stop container {id}"))?;
+        Ok(())
     }
 
     pub async fn restart(&self, id: &str) -> Result<()> {

@@ -6,7 +6,7 @@ name = "sandpolis-snapshot"
 version = "0.0.1"
 
 [build-dependencies]
-slint-build = { version = "1.18", optional = true }
+slint-build = { version = "1.19", optional = true }
 
 [dependencies]
 anyhow = { workspace = true }
@@ -23,7 +23,7 @@ tokio = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
 bevy = { workspace = true, optional = true }
 gesso = { workspace = true, optional = true }
-slint = { version = "1.18", optional = true, default-features = false, features = [
+slint = { version = "1.19", optional = true, default-features = false, features = [
   "std",
   "compat-1-2",
   "backend-winit",

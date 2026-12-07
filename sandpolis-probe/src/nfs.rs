@@ -57,20 +57,22 @@ mod server {
     /// Build the AUTH_UNIX credential the export will be accessed under. NFSv3
     /// has no real authentication — the uid/gid are simply asserted — so this is
     /// about matching the export's `squash` settings, not about secrecy.
-    fn credential(config: &NfsProbeConfig) -> opaque_auth<'static> {
-        opaque_auth::auth_unix(&auth_unix {
-            stamp: 0,
-            machinename: Opaque::borrowed(b"sandpolis"),
-            uid: config.uid.unwrap_or(0),
-            gid: config.gid.unwrap_or(0),
-            gids: vec![],
-        })
+    fn credential(config: &NfsProbeConfig) -> Result<opaque_auth<'static>> {
+        let auth = auth_unix::new(
+            0,
+            b"sandpolis",
+            config.uid.unwrap_or(0),
+            config.gid.unwrap_or(0),
+            vec![],
+        )?;
+        Ok(opaque_auth::auth_unix(&auth)?)
     }
 
     impl NfsFs {
         /// Mount `config.export` on `ip`.
         pub async fn mount(ip: IpAddr, config: &NfsProbeConfig) -> Result<Self> {
-            let credential = credential(config);
+            let credential =
+                credential(config).context("failed to build the AUTH_UNIX credential")?;
             let mut builder =
                 Nfs3ConnectionBuilder::new(TokioConnector, ip.to_string(), &config.export)
                     .portmapper_port(config.portmapper_port.unwrap_or(PORTMAPPER_PORT))
