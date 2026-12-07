@@ -33,7 +33,7 @@ members = [
 ]
 
 [workspace.dependencies]
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 aws-lc-rs = "1.19.0"
 axum-extra = { version = "0.12.6", features = ["typed-header"] }
 axum-macros = "0.5.1"
@@ -41,9 +41,9 @@ axum-server = { version = "0.9.2", features = ["tls-rustls"] }
 axum = { version = "0.8.9", features = ["json"] }
 base64 = "0.23.1"
 blake3 = "1"
-bollard = { version = "0.21", features = ["ssl"] }
+bollard = { version = "0.22", features = ["ssl"] }
 chrono = { version = "0.4.45", features = ["serde"] }
-clap = { version = "4.6.7", features = ["derive", "env", "string"] }
+clap = { version = "4.6.10", features = ["derive", "env", "string"] }
 colored = "3.1.1"
 futures = "0.3.34"
 futures-util = "0.3.34"
@@ -55,17 +55,17 @@ native_db = { git = "https://github.com/vincent-herlemont/native_db", features =
   "tokio",
 ] }
 native_model = "0.6.2"
-notify = "8.2"
+notify = "9.0"
 os_info = "3.15.0"
 passwords = { version = "3.1.19" }
 pem = "4.0.0"
 pty-process = { version = "0.5.4", features = ["async"] }
 png = "0.18.1"
-rand = "0.10.3"
-regex = "1.13.1"
+rand = "0.10.4"
+regex = "1.13.2"
 ron = "0.12.3"
 russh = { version = "0.65.1" }
-rustls = { version = "0.23.46", default-features = false, features = [
+rustls = { version = "0.23.48", default-features = false, features = [
   "aws_lc_rs",
 ] }
 serde_bytes = "0.11.19"
@@ -85,9 +85,9 @@ smb = { version = "0.12.1", default-features = false, features = [
 # own `list_shares` returns. Released in lockstep with `smb` (exact pins).
 smb-rpc = "0.12.1"
 serde_cbor = "0.11.2"
-serde_json = "1.0.154"
+serde_json = "1.0.156"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_with = { version = "3.24.0", features = ["chrono"] }
+serde_with = { version = "3.25.0", features = ["chrono"] }
 strum = { version = "0.28.0", features = ["derive"] }
 tempfile = "3.27.0"
 time = { version = "0.3.55" }
@@ -99,12 +99,12 @@ tower = "0.5.3"
 roniker = { git = "https://github.com/fossable/roniker" }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
-url = { version = "2.5.8", features = ["serde"] }
-uuid = { version = "1.29.2", features = ["v7", "serde", "rng-getrandom"] }
+url = { version = "2.5.9", features = ["serde"] }
+uuid = { version = "1.29.3", features = ["v7", "serde", "rng-getrandom"] }
 validator = { version = "0.21", features = ["derive"] }
 inventory = "0.3"
 # `proxy` became its own feature in zbus 6; the systemd collector derives one.
-zbus = { version = "6.3.0", default-features = false, features = [
+zbus = { version = "6.6.0", default-features = false, features = [
   "tokio",
   "proxy",
 ] }
@@ -126,7 +126,7 @@ wtransport = { version = "0.7.2", default-features = false, features = [
 
 # Terminal client exclusive
 ratatui = { version = "0.30.2", features = ["unstable"] }
-ratatui-image = { version = "11.1.0", default-features = false, features = [
+ratatui-image = { version = "12.0.0", default-features = false, features = [
   "image-defaults",
   "crossterm",
 ] }

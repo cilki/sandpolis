@@ -11,7 +11,7 @@ version = "8.0.0"
 [build-dependencies]
 roniker = { workspace = true, features = ["analyze"] }
 serde_json = { workspace = true }
-slint-build = { version = "1.18", optional = true }
+slint-build = { version = "1.19", optional = true }
 walkdir = "2"
 
 [dependencies]
@@ -66,7 +66,7 @@ axum-server = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 
 # Boot agent exclusive
-slint = { version = "1.18", optional = true, default-features = false, features = [
+slint = { version = "1.19", optional = true, default-features = false, features = [
   "std",
   "compat-1-2",
   "backend-winit",

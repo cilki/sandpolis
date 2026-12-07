@@ -10,7 +10,7 @@ anyhow = { workspace = true }
 axum-macros = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true, optional = true }
-fuser = { version = "0.18.0", optional = true, features = ["serializable"] }
+fuser = { version = "0.19.0", optional = true, features = ["serializable"] }
 inventory = { workspace = true }
 notify = { workspace = true, optional = true }
 sandpolis-client = { path = "../sandpolis-client", version = "0.0.1", optional = true }
@@ -19,7 +19,7 @@ sandpolis-probe = { path = "../sandpolis-probe", version = "0.0.1", optional = t
 sandpolis-macros = { path = "../sandpolis-macros", version = "0.0.1" }
 serde = { workspace = true }
 serde_cbor = { workspace = true, optional = true }
-sysinfo = { version = "0.40.3", optional = true }
+sysinfo = { version = "0.40.5", optional = true }
 tokio = { workspace = true, optional = true }
 tracing = { workspace = true }
 
