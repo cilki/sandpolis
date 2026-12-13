@@ -28,12 +28,21 @@ use validator::Validate;
 
 use super::GRAPHICS;
 
-/// The logo drawn above the server list when the terminal can show images.
-/// Embedded so the widget doesn't depend on any file existing at runtime.
-const BANNER_PNG: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../.github/images/sandpolis-256.png"
-));
+/// The scale the sandpolis emblem is rasterized at for the banner drawn above
+/// the server list. Well above the size it's drawn at, so fitting it into the
+/// banner area is a downscale.
+const BANNER_SCALE: f32 = 3.0;
+
+/// The sandpolis emblem from the `cilki` crate as an image, or `None` if it
+/// can't be rasterized. Built from the emblem's own SVG, so nothing is read
+/// from disk at runtime.
+fn banner_image() -> Option<image::DynamicImage> {
+    let banner = cilki::terminal::rasterize(&cilki::emblem::SANDPOLIS, BANNER_SCALE, None);
+    if banner.is_none() {
+        debug!("Failed to rasterize the sandpolis emblem");
+    }
+    banner
+}
 
 pub struct ServerListWidget {
     state: Arc<RwLock<ServerListWidgetState>>,
@@ -94,12 +103,9 @@ impl ServerListWidget {
             .build()?;
 
         let state = Arc::new(RwLock::new(ServerListWidgetState {
-            default_banner_image: GRAPHICS.as_ref().and_then(|picker| {
-                let banner = image::load_from_memory(BANNER_PNG)
-                    .inspect_err(|e| debug!(error = %e, "Failed to decode the banner image"))
-                    .ok()?;
-                Some(picker.new_resize_protocol(banner))
-            }),
+            default_banner_image: GRAPHICS
+                .as_ref()
+                .and_then(|picker| Some(picker.new_resize_protocol(banner_image()?))),
             mode: ServerListWidgetMode::Normal,
             add_server_widget: AddServerWidget::default(),
             loading_widget: LoadingWidget::new("Connecting to server..."),
@@ -845,8 +851,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn banner_is_a_decodable_image() {
-        let banner = image::load_from_memory(BANNER_PNG).unwrap();
+    fn banner_is_the_rasterized_emblem() {
+        let banner = banner_image().unwrap();
         assert!(banner.width() > 0 && banner.height() > 0);
+        // The emblem is an icon beside a word, so it's wider than it is tall
+        assert!(banner.width() > banner.height());
     }
 }
