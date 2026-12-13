@@ -72,7 +72,7 @@ async fn run(
 
     // A subcommand against a realm with user accounts needs a login before it
     // can do anything, so the prompt comes up front rather than mid-command.
-    ensure_authenticated(state).await?;
+    ensure_authenticated(state, options.database.storage.as_deref()).await?;
 
     spawn_client_sync(state.clone());
     command.dispatch_client(state).await
@@ -99,8 +99,14 @@ async fn hang_up(state: &InstanceState) {
 /// token, opening an interactive login prompt when one is missing. Realms
 /// without users and servers with a cached token pass straight through;
 /// non-interactive runs fail with instructions instead of hanging on a prompt.
+///
+/// `data` is the client's `--data` directory, which is the only place a token
+/// from an earlier login can have been kept.
 #[cfg(not(target_os = "android"))]
-pub async fn ensure_authenticated(state: &InstanceState) -> anyhow::Result<()> {
+pub async fn ensure_authenticated(
+    state: &InstanceState,
+    data: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
     use sandpolis_client::tui::login::{LoginOutcome, LoginPromptWidget};
     use std::io::IsTerminal;
 
@@ -130,10 +136,7 @@ pub async fn ensure_authenticated(state: &InstanceState) -> anyhow::Result<()> {
         }
 
         if !std::io::stdout().is_terminal() {
-            anyhow::bail!(
-                "authentication required for {}: run `sandpolis servers list` to log in",
-                connection.url
-            );
+            anyhow::bail!(auth_required(&connection.url, data));
         }
 
         let saved_user = state.server.servers.iter().find_map(|server| {
@@ -265,6 +268,26 @@ fn missing_realm_cert(searched: Option<&std::path::Path>) -> String {
     }
 }
 
+/// Why a non-interactive subcommand can't reach `url`, whose realm has user
+/// accounts, and how to get a login it can use. Logins only outlive the process
+/// in a `--data` directory (`data`), so without one the only way to have a token
+/// on a later run is to start passing one.
+#[cfg(not(target_os = "android"))]
+fn auth_required(url: &sandpolis_server::ServerUrl, data: Option<&std::path::Path>) -> String {
+    match data {
+        Some(dir) => format!(
+            "authentication required for {url}, and {} holds no login for it: run this \
+             command from a terminal to log in, and the login is kept there for later runs",
+            dir.display()
+        ),
+        None => format!(
+            "authentication required for {url}, and without --data <DIR> ($S7S_DATA) no \
+             login is kept between runs: run this command from a terminal with --data <DIR> \
+             to log in, then pass the same --data <DIR> to later runs"
+        ),
+    }
+}
+
 /// Why the GUI can't open a window, if it can't, given a lookup of environment
 /// variables.
 ///
@@ -364,7 +387,29 @@ pub fn spawn_server_connection(state: InstanceState, url: sandpolis_server::Serv
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::missing_display;
+    use super::{auth_required, missing_display};
+
+    fn url() -> sandpolis_server::ServerUrl {
+        "gs.example.com:8768/default".parse().unwrap()
+    }
+
+    /// A login made in a data directory is what later runs pick up, so the
+    /// error points there.
+    #[test]
+    fn auth_required_with_data_names_the_directory() {
+        let message = auth_required(&url(), Some(std::path::Path::new("/srv/s7s")));
+        assert!(message.contains("/srv/s7s"), "{message}");
+        assert!(message.contains("from a terminal"), "{message}");
+    }
+
+    /// An ephemeral client forgets every login, so logging in again without a
+    /// data directory can never help; the error has to say to pass one.
+    #[test]
+    fn auth_required_without_data_asks_for_a_data_directory() {
+        let message = auth_required(&url(), None);
+        assert!(message.contains("--data <DIR>"), "{message}");
+        assert!(!message.contains("servers list"), "{message}");
+    }
 
     fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let vars: Vec<(String, String)> = vars
