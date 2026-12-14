@@ -303,9 +303,15 @@ impl InstanceState {
     ) -> Result<Self> {
         // Create all the configured subsystems, starting with the most foundational
 
-        let instance =
+        let mut instance =
             sandpolis_instance::InstanceManager::new(database.clone(), options.instance_type)
                 .await?;
+
+        // The cluster is whatever the realm CAs this instance trusts say it is.
+        // This has to happen before `instance` is cloned into any subsystem.
+        if let Some(cluster_id) = realms.cluster_id() {
+            instance.adopt_cluster(cluster_id)?;
+        }
 
         let network = sandpolis_instance::network::NetworkManager::new(database.clone()).await?;
 

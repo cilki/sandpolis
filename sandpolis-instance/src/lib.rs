@@ -582,6 +582,31 @@ impl InstanceManager {
         Ok(instance_id)
     }
 
+    /// Record that this instance belongs to `cluster_id`.
+    ///
+    /// The identity row is seeded with a freshly generated cluster id, which
+    /// only the global stratum server's first start puts to use (it mints the
+    /// realm CA from it). Every other instance learns its cluster from the
+    /// realm CA it trusts, so without this its row — which is what replicates
+    /// to the rest of the estate — names a cluster that doesn't exist.
+    pub fn adopt_cluster(&mut self, cluster_id: ClusterId) -> Result<()> {
+        if self.cluster_id == cluster_id {
+            return Ok(());
+        }
+
+        let data: Resident<InstanceManagerData> = self.realm.resident_with(
+            DataCondition::equal(InstanceManagerDataKey::_instance_id, self.instance_id),
+            || InstanceManagerData::scoped(self.instance_id),
+        )?;
+        data.update(|d| {
+            d.cluster_id = cluster_id;
+            Ok(())
+        })?;
+
+        self.cluster_id = cluster_id;
+        Ok(())
+    }
+
     /// What this process is: agent, client, or server.
     pub fn instance_type(&self) -> InstanceType {
         self.instance_id.instance_type()
@@ -818,6 +843,30 @@ mod test_identity {
             InstanceManager::identity(&realm, InstanceType::Server)?,
             own
         );
+        Ok(())
+    }
+
+    /// The adopted cluster goes into the row that replicates to the rest of the
+    /// estate, so it's what the next start (and every peer) reads back.
+    #[tokio::test]
+    async fn test_adopted_cluster_is_persisted() -> Result<()> {
+        use crate::notification::NotificationData;
+        let database = test_db!(
+            InstanceManagerData,
+            InstanceIdentityData,
+            DomainData,
+            NotificationData
+        );
+        let mut instance = InstanceManager::new(database.clone(), InstanceType::Agent).await?;
+
+        let cluster_id = ClusterId::default();
+        assert_ne!(instance.cluster_id, cluster_id);
+        instance.adopt_cluster(cluster_id)?;
+        assert_eq!(instance.cluster_id, cluster_id);
+
+        let restarted = InstanceManager::new(database, InstanceType::Agent).await?;
+        assert_eq!(restarted.instance_id, instance.instance_id);
+        assert_eq!(restarted.cluster_id, cluster_id);
         Ok(())
     }
 

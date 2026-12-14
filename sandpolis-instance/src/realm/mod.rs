@@ -439,6 +439,49 @@ impl RealmManager {
         })
     }
 
+    /// The cluster this instance belongs to, as named by the realm CAs it
+    /// trusts: the CA in each realm database (a server's), plus the CA inside
+    /// every realm cert it attaches with (an agent's, a client's, a local
+    /// stratum server's).
+    ///
+    /// `None` when it holds no certificate yet, or when its certificates name
+    /// more than one cluster, since then no single answer is right.
+    pub fn cluster_id(&self) -> Option<ClusterId> {
+        let mut ids = std::collections::BTreeSet::new();
+
+        for realm in self.iter() {
+            let Ok(r) = realm.database.r_transaction() else {
+                continue;
+            };
+            let Ok(certs) = (|| -> Result<Vec<RealmCert>> {
+                Ok(r.scan().primary()?.all()?.collect::<Result<Vec<_>, _>>()?)
+            })() else {
+                continue;
+            };
+            ids.extend(
+                certs
+                    .iter()
+                    .filter(|c| c.cert_type == RealmCertType::Cluster)
+                    .filter_map(|c| c.cluster_id().ok()),
+            );
+        }
+
+        #[cfg(any(feature = "agent", feature = "client", feature = "server"))]
+        ids.extend(
+            self.endpoint_certs
+                .read()
+                .unwrap()
+                .iter()
+                .filter_map(|c| c.cluster_id().ok()),
+        );
+
+        let mut ids = ids.into_iter();
+        match (ids.next(), ids.next()) {
+            (Some(id), None) => Some(id),
+            _ => None,
+        }
+    }
+
     /// The realm called `name`, or `None` if this instance doesn't know it.
     pub fn get(&self, name: &RealmName) -> Option<Realm> {
         self.inner.read().unwrap().get(name).cloned()
@@ -1119,6 +1162,46 @@ mod test_enrollment {
         assert!(clone.has_endpoint_certs());
         assert!(clone.find_endpoint_cert(name.clone()).is_ok());
         assert!(clone.realm(name).is_ok());
+        Ok(())
+    }
+
+    /// An agent or client knows its cluster only from the realm cert it
+    /// attaches with, and a local stratum server from the CA it was issued.
+    #[tokio::test]
+    async fn cluster_id_comes_from_the_trusted_ca() -> Result<()> {
+        let realms = manager(replica()?);
+        assert_eq!(realms.cluster_id(), None);
+
+        let cluster_id = crate::ClusterId::default();
+        let ca = RealmCert::new_cluster(cluster_id, RealmName::default())?;
+        realms.add_endpoint_cert(ca.endpoint_cert(&"gs.example.com:8768".parse()?)?)?;
+        assert_eq!(realms.cluster_id(), Some(cluster_id));
+
+        // The CA enrollment installs names the same cluster, so it's no conflict.
+        let server_id = ServerId::random();
+        let issued = ca.server_cert(server_id)?;
+        realms.install_enrollment(
+            RealmName::default(),
+            ca.cert.clone(),
+            issued.cert,
+            issued.key.unwrap(),
+            server_id.into(),
+        )?;
+        assert_eq!(realms.cluster_id(), Some(cluster_id));
+        Ok(())
+    }
+
+    /// Certificates from two different clusters leave no single right answer.
+    #[tokio::test]
+    async fn cluster_id_is_unknown_across_clusters() -> Result<()> {
+        let realms = manager(replica()?);
+        for realm in ["alpha", "bravo"] {
+            let ca = RealmCert::new_cluster(crate::ClusterId::default(), realm.parse()?)?;
+            realms.add_endpoint_cert(
+                ca.endpoint_cert(&format!("gs.example.com:8768/{realm}").parse()?)?,
+            )?;
+        }
+        assert_eq!(realms.cluster_id(), None);
         Ok(())
     }
 
