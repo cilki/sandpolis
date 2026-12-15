@@ -49,9 +49,11 @@ pub enum LoginResponse {
         totp_required: bool,
     },
 
-    /// The password was stored and a TOTP secret was generated. The client
-    /// displays the otpauth URL for the user to enroll, then retries the login
-    /// with a code.
+    /// The password was accepted and the user has a TOTP secret to enroll:
+    /// either one was just generated, or a login without a code found the
+    /// previous enrollment never completed, and this is the same secret again.
+    /// The client displays the otpauth URL for the user to enroll, then retries
+    /// the login with a code.
     TotpSetupRequired { otpauth_url: String },
 
     /// The request was invalid

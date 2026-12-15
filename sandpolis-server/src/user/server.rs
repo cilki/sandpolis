@@ -67,6 +67,23 @@ pub struct PasswordData {
     pub totp_secret: Option<String>,
 }
 
+/// A TOTP secret that was generated for the user but that no login has proved
+/// yet with a code from it.
+///
+/// The secret is shown once, in the response that generates it, so while this
+/// row exists a login with the right password and no code is shown the secret
+/// again instead of being denied — otherwise a client closed before the user
+/// scanned it would lock the account out for good. The first login with a
+/// valid code removes it. A secret without one (including every secret
+/// generated before this existed) is enrolled, and a login without a code is
+/// denied.
+#[data]
+#[derive(Default)]
+pub struct TotpPendingData {
+    #[secondary_key]
+    pub user: UserName,
+}
+
 impl UserManager {
     pub async fn user(&self, realm: &RealmName, username: &UserName) -> Result<UserData> {
         let users = self
@@ -194,6 +211,7 @@ impl UserManager {
         for password in passwords {
             rw.remove(password)?;
         }
+        remove_totp_pending(&rw, user)?;
         rw.commit()?;
 
         Ok(())
@@ -275,6 +293,10 @@ impl UserManager {
             ..Default::default()
         };
         rw.insert(password.clone())?;
+        rw.insert(TotpPendingData {
+            user: password.user.clone(),
+            ..Default::default()
+        })?;
         rw.commit()?;
 
         Ok(password)
@@ -302,9 +324,37 @@ impl UserManager {
         );
 
         rw.upsert(password.clone())?;
+        rw.insert(TotpPendingData {
+            user: password.user.clone(),
+            ..Default::default()
+        })?;
         rw.commit()?;
 
         Ok(password)
+    }
+
+    /// Whether the user's TOTP secret still awaits its first valid code.
+    pub fn totp_pending(&self, realm: &RealmName, user: &UserName) -> Result<bool> {
+        let db = self.database.realm(realm.clone())?;
+        let r = db.r_transaction()?;
+
+        let pending: Vec<TotpPendingData> = r
+            .scan()
+            .secondary(TotpPendingDataKey::user)?
+            .equal(user.clone())?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(!pending.is_empty())
+    }
+
+    /// Close the user's TOTP enrollment, now that a login has presented a
+    /// valid code from the secret. From here on the secret is never shown
+    /// again and a login without a code is denied.
+    pub fn confirm_totp(&self, realm: &RealmName, user: &UserName) -> Result<()> {
+        let db = self.database.realm(realm.clone())?;
+        let rw = db.write(DataScope::Global)?;
+        remove_totp_pending(&rw, user)?;
+        rw.commit()?;
+        Ok(())
     }
 
     /// The user's current password, or `None` if one was never set (the
@@ -340,6 +390,21 @@ impl UserManager {
                 .0,
         )?))
     }
+}
+
+fn remove_totp_pending(
+    rw: &native_db::transaction::RwTransaction<'_>,
+    user: &UserName,
+) -> Result<()> {
+    let pending: Vec<TotpPendingData> = rw
+        .scan()
+        .secondary(TotpPendingDataKey::user)?
+        .equal(user.clone())?
+        .collect::<Result<Vec<_>, _>>()?;
+    for row in pending {
+        rw.remove(row)?;
+    }
+    Ok(())
 }
 
 impl Display for PasswordData {
