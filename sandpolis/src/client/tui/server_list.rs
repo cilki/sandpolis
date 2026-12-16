@@ -2,17 +2,19 @@
 use anyhow::Result;
 use ratatui::{
     buffer::Buffer,
-    crossterm::event::{Event, KeyCode, KeyEventKind},
+    crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers},
     layout::{Alignment, Constraint, Layout, Rect},
     style::{Style, Stylize},
     text::{Line, Text},
-    widgets::{Block, Borders, ListItem, Paragraph, StatefulWidget, Widget, WidgetRef},
+    widgets::{
+        Block, Borders, Clear, ListItem, Paragraph, StatefulWidget, Widget, WidgetRef, Wrap,
+    },
 };
 use ratatui_image::{StatefulImage, protocol::StatefulProtocol};
 use sandpolis_client::tui::{
     EventHandler, Panel, help::HelpWidget, loading::LoadingWidget, resident_vec::ResidentVecWidget,
 };
-use sandpolis_instance::database::{Data, DataCreation, DataIdentifier};
+use sandpolis_instance::database::Data;
 use sandpolis_server::ServerUrl;
 use sandpolis_server::login::{LoginPassword, LoginRequest, LoginResponse};
 use sandpolis_server::user::UserName;
@@ -71,7 +73,7 @@ enum ServerListWidgetMode {
 
 impl ServerListWidget {
     pub fn new(server_manager: ServerManager) -> anyhow::Result<Self> {
-        let server_list_widget = ResidentVecWidget::builder(server_manager.servers.clone())
+        let mut server_list_widget = ResidentVecWidget::builder(server_manager.servers.clone())
             .title("Server Selection")
             .item_renderer(|server_resident| {
                 let server_data = server_resident.read();
@@ -101,6 +103,10 @@ impl ServerListWidget {
                 Some(event)
             })
             .build()?;
+
+        // The list only moves its selection while it has focus, and this
+        // widget starts out focused.
+        server_list_widget.set_focus(true);
 
         let state = Arc::new(RwLock::new(ServerListWidgetState {
             default_banner_image: GRAPHICS
@@ -204,6 +210,15 @@ impl WidgetRef for ServerListWidget {
                     Line::from("Press Esc to return").cyan(),
                 ];
 
+                let [_, popup_area, _] = Layout::vertical([
+                    Constraint::Percentage(30),
+                    Constraint::Percentage(40),
+                    Constraint::Percentage(30),
+                ])
+                .areas(buf.area);
+
+                // The list underneath would otherwise show through the gaps
+                Clear.render(popup_area, buf);
                 Paragraph::new(message)
                     .alignment(Alignment::Center)
                     .block(
@@ -212,17 +227,7 @@ impl WidgetRef for ServerListWidget {
                             .title("Connected")
                             .style(Style::default().white()),
                     )
-                    .render(
-                        ratatui::layout::Layout::default()
-                            .direction(ratatui::layout::Direction::Vertical)
-                            .constraints([
-                                ratatui::layout::Constraint::Percentage(30),
-                                ratatui::layout::Constraint::Percentage(40),
-                                ratatui::layout::Constraint::Percentage(30),
-                            ])
-                            .split(buf.area)[1],
-                        buf,
-                    );
+                    .render(popup_area, buf);
             }
             _ => (),
         }
@@ -393,71 +398,33 @@ impl EventHandler for ServerListWidget {
                     KeyCode::Enter => {
                         if let Ok(form_data) = state.add_server_widget.get_form_data() {
                             state.mode = ServerListWidgetMode::TryingLogin;
+                            state.add_server_widget.error = None;
 
                             let server_manager = self.server_manager.clone();
                             let state = self.state.clone();
 
                             tokio::spawn(async move {
-                                state.write().unwrap().add_server_widget =
-                                    AddServerWidget::default(); // Reset login form
+                                let result = add_server(&server_manager, form_data).await;
 
-                                match server_manager.connect(form_data.server_url.clone()).await {
-                                    Ok(connection) => {
-                                        match connection
-                                            .login(LoginRequest {
-                                                username: form_data.username.clone(),
-                                                password: LoginPassword::new(
-                                                    connection.cluster_id,
-                                                    &form_data.password,
-                                                ),
-                                                setup: false,
-                                                totp_token: form_data.totp,
-                                                lifetime: None,
-                                            })
-                                            .await
-                                        {
-                                            Ok(LoginResponse::Ok(client_auth_token)) => {
-                                                debug!("Login successful, saving server");
-                                                match server_manager.save_server(SavedServerData {
-                                                        address: form_data.server_url,
-                                                        token: client_auth_token,
-                                                        user: form_data.username,
-                                                        // TODO this sucks
-                                                        _id: DataIdentifier::default(),
-                                                        _revision:
-                                                            sandpolis_instance::database::DataRevision::Latest(
-                                                                0,
-                                                            ),
-                                                        _creation: DataCreation::default(),
-                                                    }) {
-                                                        Ok(_) => {
-                                                            debug!("Server saved successfully");
-                                                            state.write().unwrap().mode =
-                                                                ServerListWidgetMode::Normal;
-                                                        }
-                                                        Err(e) => {
-                                                            debug!(
-                                                                error = %e,
-                                                                "Failed to save server"
-                                                            );
-                                                            // TODO show error dialog
-                                                            state.write().unwrap().mode =
-                                                                ServerListWidgetMode::Normal;
-                                                        }
-                                                    }
-                                            }
-                                            _ => {
-                                                debug!("Login failed");
-                                                // TODO show login failed dialog
-                                                state.write().unwrap().mode =
-                                                    ServerListWidgetMode::Normal;
-                                            }
-                                        }
+                                let mut state = state.write().unwrap();
+                                // Esc during the attempt already dismissed the
+                                // form, so there's nothing left to report into.
+                                if !matches!(state.mode, ServerListWidgetMode::TryingLogin) {
+                                    return;
+                                }
+                                match result {
+                                    Ok(()) => {
+                                        debug!("Server saved successfully");
+                                        state.add_server_widget = AddServerWidget::default();
+                                        state.mode = ServerListWidgetMode::Normal;
                                     }
-                                    Err(e) => {
-                                        debug!(error = %e, "Connection failed");
-                                        // TODO show connection failed dialog
-                                        state.write().unwrap().mode = ServerListWidgetMode::Normal;
+                                    // Back to the form as it was filled in, so
+                                    // a typo is a correction away rather than a
+                                    // start over.
+                                    Err(error) => {
+                                        debug!(%error, "Failed to add server");
+                                        state.add_server_widget.error = Some(error);
+                                        state.mode = ServerListWidgetMode::Adding;
                                     }
                                 }
                             });
@@ -480,15 +447,26 @@ impl EventHandler for ServerListWidget {
                         state.add_server_widget.move_cursor_right();
                         return None;
                     }
-                    KeyCode::Char(ch) => {
+                    // A Ctrl chord isn't text: typing it into the field would
+                    // also keep Ctrl-C from reaching whoever quits on it.
+                    KeyCode::Char(ch)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
                         state.add_server_widget.handle_char_input(ch);
                         return None;
                     }
                     _ => {}
                 },
-                // Neither mode owns any keys of its own yet, so anything
-                // arriving here falls through to whoever owns this widget.
-                ServerListWidgetMode::Connected | ServerListWidgetMode::Selecting => {}
+                ServerListWidgetMode::Connected => {
+                    if key.code == KeyCode::Esc {
+                        state.mode = ServerListWidgetMode::Normal;
+                        return None;
+                    }
+                }
+                // Owns no keys of its own yet, so anything arriving here falls
+                // through to whoever owns this widget.
+                ServerListWidgetMode::Selecting => {}
             }
         }
         Some(event)
@@ -502,6 +480,55 @@ impl Panel for ServerListWidget {
     }
 }
 
+/// Log in to the server the form names and save it with the token that comes
+/// back. The error is worded for the form to show.
+async fn add_server(server_manager: &ServerManager, form: ServerFormData) -> Result<(), String> {
+    let connection = server_manager
+        .connect(form.server_url.clone())
+        .await
+        .map_err(|e| format!("Connection failed: {e:#}"))?;
+
+    let response = connection
+        .login(LoginRequest {
+            username: form.username.clone(),
+            password: LoginPassword::new(connection.cluster_id, &form.password),
+            setup: false,
+            totp_token: form.totp,
+            lifetime: None,
+        })
+        .await
+        .map_err(|e| format!("Login failed: {e:#}"))?;
+
+    let token = match response {
+        LoginResponse::Ok(token) => token,
+        LoginResponse::Denied => return Err("Invalid username, password, or code".to_string()),
+        LoginResponse::Expired => return Err("Account has expired".to_string()),
+        LoginResponse::Invalid => return Err("Invalid login request".to_string()),
+        // First-login setup takes a dialog this form doesn't have
+        LoginResponse::PasswordSetupRequired { .. } => {
+            return Err(format!("{} has not set a password yet", form.username));
+        }
+        LoginResponse::TotpSetupRequired { .. } => {
+            return Err(format!(
+                "{} has not enrolled a one-time code yet",
+                form.username
+            ));
+        }
+    };
+
+    // Not `save_server`: a server that's already in the list gets its entry
+    // refreshed rather than a second one.
+    server_manager
+        .update_server_token(&form.server_url, form.username, token)
+        .map_err(|e| format!("Failed to save server: {e:#}"))
+}
+
+/// Byte offset of the `chars`-th character of `s`, or of its end when `s` is
+/// shorter than that.
+fn byte_offset(s: &str, chars: usize) -> usize {
+    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
+}
+
 #[derive(Debug, Clone, Default)]
 struct AddServerWidget {
     server_url: String,
@@ -509,7 +536,11 @@ struct AddServerWidget {
     password: String,
     totp: String,
     focused_field: FormField,
+    /// Where the cursor sits in the focused field, counted in characters (not
+    /// bytes, which is what `String` indexes by).
     cursor_position: usize,
+    /// Why the last attempt to add the server failed, until the form changes.
+    error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -543,12 +574,7 @@ impl AddServerWidget {
     }
 
     fn update_cursor_position(&mut self) {
-        self.cursor_position = match self.focused_field {
-            FormField::ServerUrl => self.server_url.len(),
-            FormField::Username => self.username.len(),
-            FormField::Password => self.password.len(),
-            FormField::Totp => self.totp.len(),
-        };
+        self.cursor_position = self.current_field_value().chars().count();
     }
 
     fn current_field_value(&self) -> &str {
@@ -584,24 +610,28 @@ impl AddServerWidget {
 
         let cursor_pos = self.cursor_position;
         let field = self.current_field_value_mut();
-        field.insert(cursor_pos, ch);
+        field.insert(byte_offset(field, cursor_pos), ch);
         self.cursor_position += 1;
+        self.error = None;
     }
 
     fn handle_backspace(&mut self) {
         if self.cursor_position > 0 {
             let cursor_pos = self.cursor_position;
             let field = self.current_field_value_mut();
-            field.remove(cursor_pos - 1);
+            field.remove(byte_offset(field, cursor_pos - 1));
             self.cursor_position -= 1;
+            self.error = None;
         }
     }
 
     fn handle_delete(&mut self) {
         let cursor_pos = self.cursor_position;
         let field = self.current_field_value_mut();
-        if cursor_pos < field.len() {
-            field.remove(cursor_pos);
+        let at = byte_offset(field, cursor_pos);
+        if at < field.len() {
+            field.remove(at);
+            self.error = None;
         }
     }
 
@@ -612,7 +642,7 @@ impl AddServerWidget {
     }
 
     fn move_cursor_right(&mut self) {
-        let field_len = self.current_field_value().len();
+        let field_len = self.current_field_value().chars().count();
         if self.cursor_position < field_len {
             self.cursor_position += 1;
         }
@@ -710,14 +740,15 @@ impl WidgetRef for AddServerWidget {
         let inner = block.inner(area);
         block.render(area, buf);
 
-        // Layout: title + 4 form fields + submit/cancel instructions
+        // Layout: 4 form fields, each with a blank row under it, then the
+        // instructions. Those get two rows because what goes there — the
+        // validation errors, why a login failed — doesn't fit on one.
         let chunks = Layout::vertical([
             Constraint::Length(2), // Server URL
             Constraint::Length(2), // Username
             Constraint::Length(2), // Password
             Constraint::Length(2), // TOTP (optional)
-            Constraint::Length(1), // Spacing
-            Constraint::Length(1), // Instructions
+            Constraint::Length(2), // Instructions
         ])
         .split(inner);
 
@@ -751,9 +782,11 @@ impl WidgetRef for AddServerWidget {
             buf,
         );
 
-        // Render instructions or validation errors
+        // Render instructions, validation errors, or why the last attempt failed
         let errors = self.get_validation_errors();
-        let text = if self.get_form_data().is_ok() {
+        let text = if let Some(error) = &self.error {
+            Line::from(error.clone()).red()
+        } else if self.get_form_data().is_ok() {
             Line::from("Enter: Connect  •  Esc: Cancel  •  Tab: Next Field").gray()
         } else if !errors.is_empty() {
             Line::from(format!("Errors: {}", errors.join(", "))).red()
@@ -761,7 +794,9 @@ impl WidgetRef for AddServerWidget {
             Line::from("Tab: Next Field  •  Esc: Cancel  •  (Enter server URL, username, and password to connect)").gray()
         };
 
-        Paragraph::new(text).render(chunks[5], buf);
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .render(chunks[4], buf);
     }
 }
 
@@ -825,7 +860,7 @@ impl AddServerWidget {
             }
             masked.into_iter().collect()
         } else {
-            "*".repeat(self.password.len())
+            "*".repeat(self.password.chars().count())
         };
 
         let chunks = Layout::horizontal([
@@ -849,6 +884,196 @@ impl AddServerWidget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::crossterm::event::KeyEvent;
+    use sandpolis_instance::database::{DataCreation, DataIdentifier, DataRevision};
+    use sandpolis_server::user::ClientAuthToken;
+
+    fn press(widget: &mut ServerListWidget, code: KeyCode) -> Option<Event> {
+        widget.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
+    }
+
+    fn type_text(widget: &mut ServerListWidget, text: &str) {
+        for ch in text.chars() {
+            assert!(press(widget, KeyCode::Char(ch)).is_none());
+        }
+    }
+
+    /// Wait for something that lands on another task: the outcome of an
+    /// attempt, or the database watcher catching up with a removal.
+    async fn eventually(condition: impl Fn() -> bool) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !condition() {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    /// The saved servers' addresses, in list order.
+    fn addresses(server_manager: &ServerManager) -> Vec<String> {
+        server_manager
+            .servers
+            .iter()
+            .map(|server| server.read().address.to_string())
+            .collect()
+    }
+
+    /// A server list over an in-memory client that has `servers` saved and no
+    /// realm cert, so nothing it's asked to connect to can be reached.
+    async fn widget(servers: &[&str]) -> Result<(ServerListWidget, ServerManager)> {
+        let mut options = crate::RuntimeOptions::embedded();
+        options.database.storage = None;
+        let state = crate::endpoint_state(&options, Vec::new()).await?;
+
+        for address in servers {
+            state.server.save_server(SavedServerData {
+                address: address.parse()?,
+                token: ClientAuthToken::default(),
+                user: UserName::default(),
+                _id: DataIdentifier::default(),
+                _revision: DataRevision::Latest(0),
+                _creation: DataCreation::default(),
+            })?;
+        }
+
+        Ok((
+            ServerListWidget::new(state.server.clone())?,
+            state.server.clone(),
+        ))
+    }
+
+    /// The cursor counts characters, so text outside ASCII — a password, most
+    /// likely — is edited where the cursor is rather than panicking on a byte
+    /// offset that falls inside a character.
+    #[test]
+    fn form_edits_text_outside_ascii() {
+        let mut form = AddServerWidget {
+            focused_field: FormField::Password,
+            ..Default::default()
+        };
+
+        for ch in "pä€s".chars() {
+            form.handle_char_input(ch);
+        }
+        assert_eq!(form.password, "pä€s");
+        assert_eq!(form.cursor_position, 4);
+
+        // Backspace takes the whole character before the cursor
+        form.move_cursor_left();
+        form.handle_backspace();
+        assert_eq!(form.password, "päs");
+        assert_eq!(form.cursor_position, 2);
+
+        // Insertion and deletion happen at the cursor, mid-string
+        form.move_cursor_left();
+        form.handle_char_input('ö');
+        assert_eq!(form.password, "pöäs");
+        form.handle_delete();
+        assert_eq!(form.password, "pös");
+
+        // The cursor stops at the last character, not the last byte
+        for _ in 0..10 {
+            form.move_cursor_right();
+        }
+        assert_eq!(form.cursor_position, 3);
+        form.handle_delete();
+        assert_eq!(form.password, "pös");
+
+        // Coming back to the field lands after its last character
+        form.next_field();
+        form.prev_field();
+        assert_eq!(form.cursor_position, 3);
+    }
+
+    /// `j` moves the selection, so the keys that act on a server reach more
+    /// than the first one.
+    #[tokio::test]
+    async fn selection_moves_off_the_first_server() -> Result<()> {
+        let (mut widget, server_manager) = widget(&["one.example.com", "two.example.com"]).await?;
+        let first = widget.server_list_widget.read().unwrap().items()[0]
+            .read()
+            .address
+            .to_string();
+
+        // Down one, then remove what's selected: the first server is what's left
+        assert!(press(&mut widget, KeyCode::Char('j')).is_none());
+        assert!(press(&mut widget, KeyCode::Char('X')).is_none());
+
+        eventually(|| server_manager.servers.len() == 1).await?;
+        assert_eq!(addresses(&server_manager), [first]);
+        Ok(())
+    }
+
+    /// An attempt that fails comes back to the form, still filled in, saying
+    /// why — and saves nothing.
+    #[tokio::test]
+    async fn failed_add_reports_into_the_form() -> Result<()> {
+        let (mut widget, server_manager) = widget(&[]).await?;
+
+        press(&mut widget, KeyCode::Char('a'));
+        type_text(&mut widget, "gs.example.com");
+        press(&mut widget, KeyCode::Tab);
+        type_text(&mut widget, "admin");
+        press(&mut widget, KeyCode::Tab);
+        type_text(&mut widget, "hunter42");
+        press(&mut widget, KeyCode::Enter);
+
+        // No realm cert is loaded, so the attempt fails before it dials
+        let state = widget.state.clone();
+        eventually(|| {
+            !matches!(
+                state.read().unwrap().mode,
+                ServerListWidgetMode::TryingLogin
+            )
+        })
+        .await?;
+
+        {
+            let state = state.read().unwrap();
+            assert!(matches!(state.mode, ServerListWidgetMode::Adding));
+            let error = state.add_server_widget.error.as_deref().unwrap_or_default();
+            assert!(error.starts_with("Connection failed: "), "{error}");
+            assert_eq!(state.add_server_widget.server_url, "gs.example.com");
+            assert_eq!(state.add_server_widget.password, "hunter42");
+        }
+        assert!(addresses(&server_manager).is_empty());
+
+        // Editing the form takes the stale error down
+        press(&mut widget, KeyCode::Backspace);
+        assert!(state.read().unwrap().add_server_widget.error.is_none());
+        Ok(())
+    }
+
+    /// Ctrl-C isn't typed into the focused field; it's left for the caller,
+    /// which quits on it.
+    #[tokio::test]
+    async fn ctrl_c_passes_through_the_form() -> Result<()> {
+        let (mut widget, _) = widget(&[]).await?;
+        press(&mut widget, KeyCode::Char('a'));
+
+        let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(widget.handle_event(ctrl_c.clone()), Some(ctrl_c));
+        assert_eq!(
+            widget.state.read().unwrap().add_server_widget.server_url,
+            ""
+        );
+        Ok(())
+    }
+
+    /// The connected view says Esc returns to the list, so it has to.
+    #[tokio::test]
+    async fn esc_leaves_the_connected_view() -> Result<()> {
+        let (mut widget, _) = widget(&[]).await?;
+        widget.state.write().unwrap().mode = ServerListWidgetMode::Connected;
+
+        assert!(press(&mut widget, KeyCode::Esc).is_none());
+        assert!(matches!(
+            widget.state.read().unwrap().mode,
+            ServerListWidgetMode::Normal
+        ));
+        Ok(())
+    }
 
     #[test]
     fn banner_is_the_rasterized_emblem() {
