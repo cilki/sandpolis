@@ -91,6 +91,46 @@ impl PromptState {
     }
 }
 
+/// Width of the prompt's popup, borders included.
+const POPUP_WIDTH: u16 = 64;
+
+/// What the TOTP enrollment step shows above its code field, as lines no
+/// wider than `width`.
+///
+/// An otpauth URL is longer than the popup is wide, and a paragraph cuts a
+/// line off at its edge, which would leave the user holding a truncated
+/// secret. So the secret gets a line of its own, grouped the way
+/// authenticator apps take it for manual entry, and the whole URL follows,
+/// broken over as many lines as it needs.
+fn enrollment_lines(otpauth_url: &str, width: usize) -> Vec<String> {
+    let mut lines = vec!["Add this secret to your authenticator app:".to_string()];
+
+    let secret = otpauth_url
+        .split_once('?')
+        .and_then(|(_, query)| {
+            query
+                .split('&')
+                .find_map(|param| param.strip_prefix("secret="))
+        })
+        .filter(|secret| !secret.is_empty());
+    if let Some(secret) = secret {
+        let groups: Vec<String> = secret
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(4)
+            .map(|group| group.iter().collect())
+            .collect();
+        lines.push(format!("  {}", groups.join(" ")));
+        lines.push(String::new());
+        lines.push("or as a link:".to_string());
+    }
+
+    let chars: Vec<char> = otpauth_url.chars().collect();
+    lines.extend(chars.chunks(width.max(1)).map(|line| line.iter().collect()));
+    lines.push(String::new());
+    lines
+}
+
 pub struct LoginPromptWidget {
     connection: ServerConnection,
     state: Arc<Mutex<PromptState>>,
@@ -218,15 +258,17 @@ impl WidgetRef for LoginPromptWidget {
         self.process_pending(&mut state);
 
         let fields = state.fields();
-        let extra = match &state.mode {
-            PromptMode::TotpEnroll { .. } => 4,
-            _ => 0,
+        let enrollment = match &state.mode {
+            PromptMode::TotpEnroll { otpauth_url } => {
+                enrollment_lines(otpauth_url, POPUP_WIDTH as usize - 2)
+            }
+            _ => Vec::new(),
         };
-        let height = (fields.len() as u16) * 2 + 7 + extra;
+        let height = (fields.len() as u16) * 2 + 7 + enrollment.len() as u16;
         let [popup] = Layout::vertical([Constraint::Length(height)])
             .flex(Flex::Center)
             .areas(area);
-        let [popup] = Layout::horizontal([Constraint::Length(64)])
+        let [popup] = Layout::horizontal([Constraint::Length(POPUP_WIDTH)])
             .flex(Flex::Center)
             .areas(popup);
 
@@ -251,10 +293,8 @@ impl WidgetRef for LoginPromptWidget {
                     lines.push(Line::from("Two-factor enrollment follows"));
                 }
             }
-            PromptMode::TotpEnroll { otpauth_url } => {
-                lines.push(Line::from("Add this secret to your authenticator app:"));
-                lines.push(Line::from(otpauth_url.clone()));
-                lines.push(Line::from(""));
+            PromptMode::TotpEnroll { .. } => {
+                lines.extend(enrollment.into_iter().map(Line::from));
             }
         }
 
@@ -338,5 +378,46 @@ impl EventHandler for LoginPromptWidget {
         // Everything is consumed: the prompt owns the terminal until it ends,
         // and `q` has to be typeable in every field.
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enrollment_lines;
+
+    /// The shape `add_totp` hands out: a 32-character secret makes the URL
+    /// longer than the popup is wide.
+    const URL: &str =
+        "otpauth://totp/Sandpolis:admin?secret=Z7SFH6T3AZSTNHE2FFQZL457ABCDEFGH&issuer=Sandpolis";
+
+    #[test]
+    fn enrollment_shows_the_whole_secret() {
+        let lines = enrollment_lines(URL, 62);
+        assert!(
+            lines.iter().all(|line| line.chars().count() <= 62),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.contains(&"  Z7SF H6T3 AZST NHE2 FFQZ L457 ABCD EFGH".to_string()),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn enrollment_shows_the_whole_url() {
+        let lines = enrollment_lines(URL, 62);
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("otpauth://"))
+            .unwrap();
+        assert_eq!(lines[start..].concat(), URL);
+    }
+
+    /// A URL without a secret parameter still shows in full, just without
+    /// the grouped line.
+    #[test]
+    fn enrollment_without_a_secret_parameter() {
+        let lines = enrollment_lines("otpauth://totp/x?issuer=Sandpolis", 10);
+        assert_eq!(lines[1..].concat(), "otpauth://totp/x?issuer=Sandpolis");
     }
 }
