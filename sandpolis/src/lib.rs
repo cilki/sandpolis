@@ -85,8 +85,8 @@ pub struct RuntimeOptions {
     pub listen: std::net::SocketAddr,
 
     /// Host to name in certificates minted for realms that declare no address
-    /// of their own, from `--server-name`. `None` means detect the machine's
-    /// hostname at server start.
+    /// of their own, from `--server-name`. `None` means name the `listen`
+    /// address if it's a specific IPv4 one, else the machine's hostname.
     #[cfg(feature = "server")]
     pub server_name: Option<String>,
 

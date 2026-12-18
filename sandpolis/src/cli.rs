@@ -59,8 +59,9 @@ pub struct ServerArgs {
     ///
     /// Certificates minted for realms that declare no `address` of their own
     /// carry this host in their common name, which is where instances loading
-    /// those certificates dial. Defaults to the machine's hostname, falling
-    /// back to `127.0.0.1` if it has none.
+    /// those certificates dial. Defaults to the address `--listen` binds when
+    /// that is a specific IPv4 address, and otherwise to the machine's
+    /// hostname, falling back to `127.0.0.1` if it has none.
     #[clap(long, value_name = "HOST", env = "S7S_SERVER_NAME", value_parser = parse_server_name)]
     pub server_name: Option<String>,
 }
