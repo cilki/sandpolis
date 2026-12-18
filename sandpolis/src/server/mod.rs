@@ -116,10 +116,21 @@ pub async fn start(args: crate::cli::ServerArgs) -> Result<std::process::ExitCod
 }
 
 /// The address certificates name when a realm's config declares none:
-/// `--server-name` if given, else the machine's hostname, else loopback.
+/// `--server-name` if given, else the IPv4 address `--listen` binds when it
+/// names one, else the machine's hostname, else loopback.
+///
+/// A listener bound to one address is reachable at that address and nowhere
+/// else, while the hostname may well resolve somewhere else entirely (Debian
+/// maps it to `127.0.1.1`), which would leave every instance loading the
+/// certificate dialing a port nothing listens on.
 fn default_realm_url(options: &RuntimeOptions) -> anyhow::Result<sandpolis_server::ServerUrl> {
     let host = match options.server_name.clone() {
         Some(host) => host,
+        // Only IPv4: a bare IPv6 address doesn't survive the `host:port`
+        // forms the certificate's common name is written and dialed in.
+        None if options.listen.is_ipv4() && !options.listen.ip().is_unspecified() => {
+            options.listen.ip().to_string()
+        }
         None => match gethostname::gethostname().into_string() {
             Ok(hostname) if !hostname.is_empty() => hostname,
             _ => {
@@ -581,10 +592,26 @@ mod test_default_realm_url {
         Ok(())
     }
 
-    /// Without `--server-name`, certificates name the machine's hostname.
+    /// A listener bound to one address is only reachable there, so without
+    /// `--server-name` certificates name that address rather than a hostname
+    /// that may resolve elsewhere.
+    #[test]
+    fn names_a_specific_listen_address() -> anyhow::Result<()> {
+        let mut options = RuntimeOptions::embedded();
+        options.listen = "127.0.0.1:9100".parse()?;
+
+        let url = default_realm_url(&options)?;
+        assert_eq!(url.host, "127.0.0.1");
+        assert_eq!(url.port, 9100);
+        Ok(())
+    }
+
+    /// Without `--server-name`, a server listening on every address names the
+    /// machine's hostname.
     #[test]
     fn falls_back_to_the_machine_hostname() -> anyhow::Result<()> {
-        let options = RuntimeOptions::embedded();
+        let mut options = RuntimeOptions::embedded();
+        options.listen = "0.0.0.0:8768".parse()?;
 
         let url = default_realm_url(&options)?;
         match gethostname::gethostname().into_string() {
