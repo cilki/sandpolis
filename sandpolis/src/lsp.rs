@@ -72,9 +72,14 @@ mod test_lsp_args {
     }
 
     /// A config field whose type the index lacks draws an `unknown-type` error
-    /// on whatever value a realm config writes for it, correct or not — which
-    /// is what happens when the type lives outside a `config.rs` file, or is
-    /// named by a `crate::` path.
+    /// on whatever value a realm config writes for it, correct or not. A
+    /// field's type is resolved through its module's imports, so that is what
+    /// happens when the type is defined outside a `config.rs` file, or is
+    /// imported by a re-export of it rather than from where it is defined.
+    ///
+    /// That goes for a type serde parses from a string too (`Permission`,
+    /// `#[serde(try_from = "String")]`): it has to be indexed for the
+    /// analyzer to know that a string is how it is written.
     #[test]
     fn every_config_field_type_is_indexed() {
         let analyzer: RustAnalyzer = serde_json::from_str(include_str!(concat!(
@@ -83,18 +88,9 @@ mod test_lsp_args {
         )))
         .expect("the generated index deserializes");
 
-        // Types serde parses from a string (`#[serde(try_from = "String")]`).
-        // Indexing their definitions wouldn't help: the analyzer would expect
-        // the struct, not the string a realm config writes for them. Plain
-        // newtypes like `RealmName` don't belong here: serde reads them as
-        // `("default")`, not `"default"`, so they need indexing like any
-        // other struct.
-        const PARSED_FROM_STRINGS: &[&str] = &["Permission"];
-
         let unknown: Vec<_> = analyzer
             .validate_field_types()
             .into_iter()
-            .filter(|(_, _, ty)| !PARSED_FROM_STRINGS.contains(&ty.as_str()))
             .filter(|(owner, field, _)| {
                 // A skipped field never appears in a document.
                 !analyzer

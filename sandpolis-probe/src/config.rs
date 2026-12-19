@@ -1,4 +1,6 @@
-use sandpolis_server::ServerUrl;
+// By the path it is defined at: the configuration LSP indexes `config.rs` files
+// only, and resolves a field's type through this import.
+use sandpolis_instance::realm::config::ServerUrl;
 use serde::Deserialize;
 use serde::Serialize;
 use std::net::IpAddr;

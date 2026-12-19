@@ -1,4 +1,6 @@
-use sandpolis_instance::Permission;
+// By the path it is defined at: the configuration LSP indexes `config.rs` files
+// only, and resolves a field's type through this import.
+use sandpolis_instance::realm::config::Permission;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
