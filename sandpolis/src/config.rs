@@ -357,7 +357,7 @@ impl RealmConfig {
             std::fs::create_dir_all(parent)?;
         }
 
-        let contents = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
+        let contents = ron_options().to_string_pretty(self, ron::ser::PrettyConfig::default())?;
 
         let mut file = OpenOptions::new()
             .create(true)
@@ -426,7 +426,7 @@ impl RealmConfig {
 
         f(self)?;
 
-        let contents = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
+        let contents = ron_options().to_string_pretty(self, ron::ser::PrettyConfig::default())?;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(contents.as_bytes())?;
@@ -625,6 +625,47 @@ mod test_realm_config {
         })?;
 
         assert!(!is_read_only(&"ownwrites".parse()?));
+        Ok(())
+    }
+
+    /// Write-back uses the same RON options as `sandpolis lsp`, so the file
+    /// the server writes is one the editor accepts: no `Some(..)` around
+    /// optional values and no parentheses around newtypes.
+    #[test]
+    fn write_back_matches_the_lsp_format() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("lspformat.realm.ron");
+        std::fs::write(
+            &path,
+            r#"(user: (users: [(username: "admin", permissions: ["*"])]))"#,
+        )?;
+
+        let mut config = RealmConfig::load(&path)?;
+        config.store_ca("AAAA".into(), "BBBB".into())?;
+
+        let written = std::fs::read_to_string(&path)?;
+        assert!(!written.contains("Some("), "{written}");
+        assert!(written.contains(r#"username: "admin""#), "{written}");
+        assert!(written.contains(r#"cert: Inline("AAAA")"#), "{written}");
+
+        let reloaded = RealmConfig::load(&path)?;
+        let ca = reloaded.ca.expect("the CA was written back");
+        assert_eq!(ca.key, Some(CertSource::Inline("BBBB".into())));
+        assert_eq!(reloaded.user.users[0].username, "admin".parse()?);
+        Ok(())
+    }
+
+    /// Configs in the old format, with explicit `Some(..)` and wrapped
+    /// newtypes, are refused rather than migrated.
+    #[test]
+    fn old_format_is_refused() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("oldformat.realm.ron");
+        std::fs::write(&path, r#"(ca: Some((cert: Inline("AAAA"), key: None)))"#)?;
+        assert!(RealmConfig::load(&path).is_err());
+
+        std::fs::write(&path, r#"(user: (users: [(username: ("admin"))]))"#)?;
+        assert!(RealmConfig::load(&path).is_err());
         Ok(())
     }
 }

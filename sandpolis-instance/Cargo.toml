@@ -32,6 +32,7 @@ rcgen = { version = "0.14.11", optional = true, features = [
 ] }
 reqwest = { workspace = true, optional = true }
 ron = { workspace = true }
+roniker = { workspace = true }
 rustls-pki-types = { version = "1.16.0" }
 rustls = { workspace = true }
 sandpolis-macros = { path = "../sandpolis-macros", version = "0.0.1" }

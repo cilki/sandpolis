@@ -21,8 +21,8 @@ and TOTP secret. Nothing creates a user at runtime.
     users: [
       // `"layer:action"`, or `"shell:*"` for a whole layer, or `"*"` for
       // everything. There is no separate admin flag.
-      (username: ("admin"), permissions: ["*"]),
-      (username: ("oncall"), permissions: ["shell:*", "filesystem:session"]),
+      (username: "admin", permissions: ["*"]),
+      (username: "oncall", permissions: ["shell:*", "filesystem:session"]),
     ],
   ),
 )

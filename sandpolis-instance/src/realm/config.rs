@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 /// Realms have unique names and are shared across the entire cluster. Realm
 /// names cannot be changed after they are created.
 ///
-/// A newtype rather than a string as far as serde is concerned, so a realm
-/// config spells it `("default")`.
+/// A newtype rather than a string as far as serde is concerned, but realm
+/// configs unwrap newtypes (see [`ron_options`]), so one spells it `"default"`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct RealmName(pub(super) String);
 
@@ -24,7 +24,7 @@ pub struct RealmName(pub(super) String);
 /// ```
 ///
 /// That's its string form; serde writes it as a struct, which is how a realm
-/// config spells it (`(host: "example.com", port: 8768, realm: ("default"))`).
+/// config spells it (`(host: "example.com", port: 8768, realm: "default")`).
 #[derive(Serialize, Deserialize, PartialEq, Clone, Debug)]
 pub struct ServerUrl {
     pub host: String,
@@ -129,10 +129,15 @@ pub struct RealmBootstrap {
     pub address: Option<ServerUrl>,
 }
 
-/// RON parsing options for the realm config: allow optional fields without an
-/// explicit `Some`.
+/// RON options for reading and writing the realm config.
+///
+/// These are roniker's, which is what `sandpolis lsp` checks a realm config
+/// against, so the file the server reads, the file it writes back, and the one
+/// the editor validates all agree: optional fields without an explicit `Some`,
+/// newtypes without their parentheses (`realm: "default"`), and a variant's
+/// struct without a second pair of them.
 pub fn ron_options() -> ron::Options {
-    ron::Options::default().with_default_extension(ron::extensions::Extensions::IMPLICIT_SOME)
+    roniker::ron_options()
 }
 
 /// Filename suffix of a realm cert, which is also how a directory full of them
