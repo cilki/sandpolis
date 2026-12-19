@@ -40,6 +40,7 @@ pub mod location;
 pub mod login;
 #[cfg(feature = "server")]
 pub mod ownership;
+pub mod realm_config;
 #[cfg(feature = "server")]
 pub mod stratum;
 pub mod user;

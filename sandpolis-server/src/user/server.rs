@@ -620,7 +620,7 @@ async fn accept_session(
     // When the realm has user accounts, a client connection must carry a token
     // from `/user/login`; its user decides which streams the connection may
     // open. A realm with no users is open, preserving the zero-setup workflow.
-    let user_gate = if peer_is_client && state.users_configured(&realm) {
+    let (user_gate, user) = if peer_is_client && state.users_configured(&realm) {
         let claims = token
             .as_deref()
             .zip(state.jwt_keys.get(&realm))
@@ -638,10 +638,11 @@ async fn accept_session(
 
         // The gate reads the live user record on every check rather than the
         // token's snapshot, so a config change is not outrun by an old token.
-        let username = claims.sub;
+        let user = claims.sub;
+        let username = user.clone();
         let users = state.users.get(&realm).cloned();
         let stream_permissions = state.stream_permissions.clone();
-        Some(std::sync::Arc::new(move |tag: u32| {
+        let gate = std::sync::Arc::new(move |tag: u32| {
             // A stream type no layer declared is closed to clients entirely.
             let Some(requirement) = stream_permissions.get(&tag) else {
                 return false;
@@ -660,9 +661,10 @@ async fn accept_session(
                             .any(|granted| granted.grants(required))
                 })
             })
-        }) as std::sync::Arc<dyn Fn(u32) -> bool + Send + Sync>)
+        }) as std::sync::Arc<dyn Fn(u32) -> bool + Send + Sync>;
+        (Some(gate), Some(user))
     } else {
-        None
+        (None, None)
     };
 
     // A network has exactly one global stratum server, so another one announcing
@@ -726,9 +728,18 @@ async fn accept_session(
     let sync_reg =
         sandpolis_instance::network::sync::SyncResponderRegistration::new(realm_db.clone());
 
+    // The realm config is only for the user this connection logged in as, in
+    // the realm its certificate put it in, so this responder is made for the
+    // connection too.
+    let config_reg = crate::realm_config::server::RealmConfigResponderRegistration {
+        realm: realm.clone(),
+        user,
+    };
+
     let mut handlers: Vec<&dyn sandpolis_instance::network::RegisterResponders> =
         sandpolis_instance::network::collected_responders().collect();
     handlers.push(&sync_reg);
+    handlers.push(&config_reg);
 
     let instance_connection = InstanceConnection::session(
         session,

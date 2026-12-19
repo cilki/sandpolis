@@ -31,6 +31,17 @@ pub(crate) fn realm_name(path: &Path) -> Result<&str> {
         })
 }
 
+/// The realm the config file at `path` declares, which its name has to be a
+/// valid realm name to do.
+pub(crate) fn realm_of(path: &Path) -> Result<RealmName> {
+    realm_name(path)?.parse::<RealmName>().with_context(|| {
+        format!(
+            "{} is not a valid realm name (lowercase letters and digits, 4-32 characters)",
+            path.display()
+        )
+    })
+}
+
 /// What the server last read from or wrote to a realm config, or the fact that
 /// the file changed underneath it and must never be written again.
 ///
@@ -208,28 +219,47 @@ impl RealmConfig {
         let path = path.as_ref();
         debug!(path = %path.display(), "Loading realm config");
 
-        let name = realm_name(path)?.parse::<RealmName>().with_context(|| {
-            format!(
-                "{} is not a valid realm name (lowercase letters and digits, 4-32 characters)",
-                path.display()
-            )
-        })?;
+        let name = realm_of(path)?;
 
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))?;
 
-        let mut config: Self = if contents.trim().is_empty() {
-            Self::default()
-        } else {
-            ron_options()
-                .from_str(&contents)
-                .with_context(|| format!("Parsing {}", path.display()))?
-        };
+        let mut config =
+            Self::parse(&contents).with_context(|| format!("Parsing {}", path.display()))?;
 
         config.path = Some(path.to_path_buf());
         config.name = name;
         record_synced(&config.name, path, &contents);
         Ok(config)
+    }
+
+    /// Read a realm config out of the text of one. A blank document (empty or
+    /// whitespace) is the defaults.
+    ///
+    /// The result has no path or name, which come from the file rather than
+    /// its contents.
+    pub fn parse(contents: &str) -> Result<Self> {
+        if contents.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(ron_options().from_str(contents)?)
+    }
+
+    /// Whether a server would come up serving `contents` as the realm config
+    /// at `path`, without loading it: nothing is recorded, so the file at
+    /// `path` is not taken to have been read.
+    ///
+    /// This is what an edit is held to before it replaces a config. It goes as
+    /// far as [`bootstrap`](Self::bootstrap), so a CA that names a certificate
+    /// file that isn't there is caught here rather than at the next start.
+    pub fn check(path: &Path, contents: &str) -> Result<()> {
+        let name = realm_of(path)?;
+
+        let mut config = Self::parse(contents)?;
+        config.path = Some(path.to_path_buf());
+        config.name = name;
+        config.bootstrap()?;
+        Ok(())
     }
 
     /// Every realm declared in `dir`, one per `*.realm.ron` file.

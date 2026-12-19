@@ -15,6 +15,8 @@ pub mod cli;
 #[cfg(feature = "client")]
 pub mod client;
 pub mod config;
+#[cfg(all(feature = "client", not(target_os = "android")))]
+pub mod edit;
 #[cfg(feature = "client")]
 pub mod lsp;
 #[cfg(feature = "server")]

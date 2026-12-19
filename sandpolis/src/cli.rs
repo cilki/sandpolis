@@ -269,6 +269,28 @@ pub enum Commands {
         args: crate::lsp::LspArgs,
     },
 
+    /// Edit a realm config in your editor, with the configuration LSP attached
+    ///
+    /// The config opens in $VISUAL (else $EDITOR, else vi). Helix and Neovim
+    /// come up with `sandpolis lsp --realm` already serving it; any other
+    /// editor is simply run on it. Nothing is saved unless a server could start
+    /// on the result, and the server applies it at its next start.
+    #[cfg(feature = "client")]
+    Edit {
+        /// The realm config to edit, a `<realm>.realm.ron` file. It is created
+        /// if it isn't there.
+        ///
+        /// Without one, the config is the one on the server this client is
+        /// attached to: it is fetched, edited here, and sent back. That takes
+        /// a login as a user holding the `server:config` permission, so the
+        /// first user of a realm is made by editing the file itself.
+        #[clap(value_name = "PATH")]
+        path: Option<PathBuf>,
+
+        #[clap(flatten)]
+        client: ClientArgs,
+    },
+
     /// Run the agent daemon
     #[cfg(feature = "agent")]
     Agent {
@@ -435,6 +457,10 @@ impl Commands {
             Commands::About => true,
             #[cfg(feature = "client")]
             Commands::Lsp { .. } => true,
+            // A file is edited where it is; only a config that has to be
+            // fetched needs a server.
+            #[cfg(feature = "client")]
+            Commands::Edit { path, .. } => path.is_some(),
             #[allow(unreachable_patterns)]
             _ => false,
         }
@@ -474,6 +500,7 @@ impl Commands {
             Commands::Servers { action } => match action {
                 ServersCommand::List { client, .. } => Some(client),
             },
+            Commands::Edit { path: None, client } => Some(client),
             #[cfg(feature = "probe")]
             Commands::Probe { client, .. } => Some(client),
             #[cfg(feature = "desktop")]
@@ -534,6 +561,10 @@ impl Commands {
             Commands::Lsp { args } => {
                 crate::lsp::run(args).await?;
             }
+            #[cfg(feature = "client")]
+            Commands::Edit {
+                path: Some(path), ..
+            } => return crate::edit::edit_file(&path),
             Commands::About => {
                 // The emblem as the terminal can take it, decided entirely by
                 // cilki: nothing when redirected or when color is turned off.
@@ -584,6 +615,7 @@ impl Commands {
         match self {
             Commands::Agents { action } => client::agents(action).await,
             Commands::Servers { action } => client::servers(action, &state.server).await,
+            Commands::Edit { path: None, .. } => crate::edit::edit_remote().await,
             #[cfg(feature = "probe")]
             Commands::Probe { action, target, .. } => {
                 sandpolis_probe::cli::dispatch(action, target, &state.probe).await
@@ -929,6 +961,52 @@ mod test_client_commands {
                 "{argv:?}"
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod test_edit_args {
+    use super::*;
+
+    fn command(argv: &[&str]) -> Commands {
+        CommandLine::try_parse_from(argv)
+            .unwrap_or_else(|e| panic!("{argv:?} should parse: {e}"))
+            .command
+    }
+
+    /// Given a file, `edit` works on it where it is: no instance, no
+    /// connection, and no realm cert to ask for.
+    #[test]
+    fn a_path_is_edited_in_place() {
+        let command = command(&["sandpolis", "edit", "./data/default.realm.ron"]);
+
+        let Commands::Edit { path, .. } = &command else {
+            panic!("expected the edit subcommand, got {command:?}");
+        };
+        assert_eq!(
+            path.as_deref(),
+            Some(std::path::Path::new("./data/default.realm.ron"))
+        );
+        assert!(command.standalone());
+        assert!(command.client_args().is_none());
+        assert!(!command.needs_realm_cert());
+    }
+
+    /// Without one, the config is the server's, so `edit` runs as a client and
+    /// needs a realm cert to connect with like any other.
+    #[test]
+    fn no_path_edits_the_servers_config() {
+        let command = command(&["sandpolis", "edit", "--realm", "./r.realm.pem"]);
+
+        assert!(!command.standalone());
+        assert_eq!(
+            command
+                .client_args()
+                .and_then(|client| client.realm.as_deref()),
+            Some(std::path::Path::new("./r.realm.pem"))
+        );
+        assert!(command.needs_realm_cert());
+        assert!(command.owns_terminal());
     }
 }
 

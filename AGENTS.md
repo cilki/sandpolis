@@ -78,7 +78,9 @@ The distinction decides five things:
   issues it a server certificate. The CA's private key never leaves the GS, so
   an LS can verify peers but never issue certificates of its own. Enrollment
   blocks the listener (with backoff) until it succeeds, since the certificate is
-  what the listener presents.
+  what the listener presents. The one way the key does travel is inside a realm
+  config that `sandpolis edit` fetches (below), to a logged-in user the config
+  itself grants `server:config`.
 - **Ownership.** Every piece of instance data has exactly one owner at a time:
   the server that instance is directly connected to. A server always owns its
   own scope; estate-wide data (users, accounts, realms) is always owned by the
@@ -133,6 +135,29 @@ A realm cert is three PEM blocks — this instance's certificate, the realm CA
 that verifies the server, and the private key — so it is readable by `openssl`
 and assembled by hand if need be. `$S7S_REALM` is the environment alias for
 `--realm`, `$S7S_DATA` for `--data`.
+
+A realm config is edited with `sandpolis edit`, which opens it in `$VISUAL` /
+`$EDITOR` with `sandpolis lsp --realm` attached (`roniker::editor` sets that up
+for Helix and Neovim) and only saves what a server could start on
+(`RealmConfig::check`):
+
+```sh
+# The file, on the GS's own host. This is also how a realm is declared and how
+# its first user is made.
+sandpolis edit ./data/default.realm.ron
+
+# The GS's copy, from a client: fetched, edited locally, and sent back over the
+# realm config stream (`sandpolis_server::realm_config`).
+sandpolis edit --realm ./ops.realm.pem
+```
+
+The stream answers a logged-in user holding `server:config` and nobody else —
+not an agent, not a client of a realm without users, both of which the stream
+permission gate lets through — and always with the config of the realm the
+connection's certificate put it in. A realm is fixed at startup, so either way
+the running server keeps what it started with, stops writing the file back
+(`config::mark_read_only`, the same as for any manual edit), and applies the
+change at its next start.
 
 Replication always follows ownership, and it is always pull-based: the owner
 serves, the replica subscribes. An agent attached to an LS has its records

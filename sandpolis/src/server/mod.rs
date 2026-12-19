@@ -13,6 +13,7 @@ use tempfile::tempdir;
 use tower_http::trace::TraceLayer;
 use tracing::info;
 
+pub mod config_store;
 pub mod config_watch;
 
 /// Bring up everything a server needs and run it: the realms it serves, the
@@ -107,6 +108,21 @@ pub async fn start(args: crate::cli::ServerArgs) -> Result<std::process::ExitCod
     write_realm_certs(&startup.endpoint_certs, options.database.storage.as_deref())?;
 
     install_persist_callbacks(&options, &stratum);
+
+    // What `sandpolis edit` reads and replaces when it is run against this
+    // server rather than on a file. Only a realm that came from a file has
+    // anything to offer it.
+    sandpolis_server::realm_config::server::set_realm_config_store(
+        config_store::RealmConfigFiles::new(
+            &options.realms,
+            if stratum.is_local() {
+                "realm configs are kept by the global stratum server, and this is a \
+                 local stratum server"
+            } else {
+                "it was started without --data, so the realm is not kept in a file"
+            },
+        ),
+    );
 
     let state = InstanceState::new(&options, database, realms, stratum.clone()).await?;
 
