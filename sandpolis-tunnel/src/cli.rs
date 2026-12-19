@@ -66,6 +66,9 @@ async fn list(target: TargetArgs) -> Result<ExitCode> {
                 t.rx_bytes,
                 t.tx_bytes,
             );
+            if let Some(error) = &t.error {
+                println!("  error: {error}");
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -140,7 +140,9 @@ pub struct TunnelData {
     /// Cumulative bytes flowing listener -> target (upload).
     pub tx_bytes: u64,
 
-    /// Why the tunnel failed, when it did.
+    /// Why the tunnel failed, when it did. On an `Active` tunnel, why the last
+    /// connection through it couldn't reach the target (cleared by the next one
+    /// that does).
     pub error: Option<String>,
 }
 

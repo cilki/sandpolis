@@ -449,6 +449,7 @@ async fn run_bridge(
             message = terminator.from.recv() => match message {
                 None => return finish(&row, None),
                 Some(TunnelStreamResponse::Connected { conn }) => {
+                    set_connect_error(&row, None);
                     if let Some(state) = conns.get_mut(&conn) {
                         state.connected = true;
                         for bytes in state.buffer.drain(..) {
@@ -459,11 +460,24 @@ async fn run_bridge(
                         }
                     }
                 }
-                Some(TunnelStreamResponse::ConnectFailed { conn, .. }) => {
+                Some(TunnelStreamResponse::ConnectFailed { conn, message }) => {
                     if conns.remove(&conn).is_some() {
                         let _ = listener.to.send(TunnelStreamRequest::Close { conn });
                         dirty = true;
                     }
+                    // The client only sees its connection close, so this is the
+                    // one place the reason can surface.
+                    let (name, target) = {
+                        let data = row.read();
+                        (data.name.clone(), data.target_addr.clone())
+                    };
+                    warn!(
+                        tunnel = %name,
+                        %target,
+                        error = %message,
+                        "Tunnel could not reach its target"
+                    );
+                    set_connect_error(&row, Some(format!("terminator: {target}: {message}")));
                 }
                 Some(TunnelStreamResponse::Data { conn, bytes }) => {
                     rx_bytes += bytes.len() as u64;
@@ -528,6 +542,22 @@ fn finish(row: &Resident<TunnelData>, error: Option<String>) -> bool {
         });
     }
     failed
+}
+
+/// Record on an active tunnel why its last connection couldn't reach the
+/// target, or clear it once one gets through. The tunnel stays `Active`: the
+/// listener is still up, and the next connection may well succeed.
+///
+/// Written only when it changes, so a target that stays down doesn't replicate
+/// a new revision for every refused connection.
+fn set_connect_error(row: &Resident<TunnelData>, error: Option<String>) {
+    if row.read().error == error {
+        return;
+    }
+    let _ = row.update(|d| {
+        d.error = error.clone();
+        Ok(())
+    });
 }
 
 /// Wait for an endpoint's `Ready` (or a fatal `Error`).
@@ -643,6 +673,77 @@ mod tests {
         drop(listener_responses);
         assert!(!bridge.await?);
         assert_eq!(row.read().state, TunnelState::Pending);
+        Ok(())
+    }
+
+    /// A connection the terminator can't dial closes on the client with no
+    /// explanation, so the reason goes on the row while the tunnel stays
+    /// `Active`, and the next connection that gets through clears it.
+    #[tokio::test]
+    async fn unreachable_target_is_reported_on_the_row() -> Result<()> {
+        let row = row()?;
+        let _ = row.update(|d| {
+            d.target_addr = "db.internal:5432".into();
+            Ok(())
+        });
+        let (listener_to, mut listener_requests) = unbounded_channel();
+        let (listener_responses, listener_from) = unbounded_channel();
+        let (terminator_to, mut terminator_requests) = unbounded_channel();
+        let (terminator_responses, terminator_from) = unbounded_channel();
+        listener_responses.send(TunnelStreamResponse::Ready)?;
+        terminator_responses.send(TunnelStreamResponse::Ready)?;
+        tokio::spawn(run_bridge(
+            Endpoint {
+                to: listener_to,
+                from: listener_from,
+            },
+            Endpoint {
+                to: terminator_to,
+                from: terminator_from,
+            },
+            row.clone(),
+            TunnelMode::Indirect,
+            CancellationToken::new(),
+        ));
+
+        let expected = "terminator: db.internal:5432: Connection refused (os error 111)";
+        for conn in [1, 2] {
+            listener_responses.send(TunnelStreamResponse::Accepted {
+                conn,
+                peer: "127.0.0.1:1".into(),
+            })?;
+            assert!(matches!(
+                next(&mut terminator_requests).await,
+                TunnelStreamRequest::Connect { conn: c } if c == conn
+            ));
+            terminator_responses.send(TunnelStreamResponse::ConnectFailed {
+                conn,
+                message: "Connection refused (os error 111)".into(),
+            })?;
+            assert!(matches!(
+                next(&mut listener_requests).await,
+                TunnelStreamRequest::Close { conn: c } if c == conn
+            ));
+        }
+        {
+            let data = row.read();
+            assert_eq!(data.state, TunnelState::Active);
+            assert_eq!(data.error.as_deref(), Some(expected));
+        }
+
+        listener_responses.send(TunnelStreamResponse::Accepted {
+            conn: 3,
+            peer: "127.0.0.1:1".into(),
+        })?;
+        next(&mut terminator_requests).await;
+        terminator_responses.send(TunnelStreamResponse::Connected { conn: 3 })?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while row.read().error.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        assert_eq!(row.read().state, TunnelState::Active);
         Ok(())
     }
 
