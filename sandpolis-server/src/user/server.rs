@@ -131,6 +131,9 @@ impl UserManager {
             .get(realm)
             .ok_or_else(|| anyhow!("Realm not found"))?;
 
+        // Before anything is removed, so a config refused here changes nothing.
+        config.check()?;
+
         for user in users.iter() {
             let data = user.read().clone();
             if !config
@@ -149,11 +152,6 @@ impl UserManager {
         let known: Vec<&Permission> = self.stream_permissions.values().flatten().collect();
 
         for configured in &config.users {
-            configured
-                .username
-                .validate()
-                .map_err(|_| anyhow!("Invalid username in realm config: {}", configured.username))?;
-
             for permission in &configured.permissions {
                 if !known.is_empty() && !known.iter().any(|required| permission.grants(required)) {
                     tracing::warn!(

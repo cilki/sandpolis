@@ -185,7 +185,8 @@ mod test_config_store {
     }
 
     /// A config the server couldn't start on never reaches the disk: malformed
-    /// RON, or a CA that has lost its private key.
+    /// RON, an unknown permission, a username no login could name, or a CA
+    /// that has lost its private key.
     #[test]
     fn replace_refuses_what_the_server_could_not_start_on() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -195,6 +196,7 @@ mod test_config_store {
         for bad in [
             "(address: ",
             "(user: (users: [(username: \"admin\", permissions: [\"nonsense\"])]))",
+            "(user: (users: [(username: \"bob\", permissions: [\"*\"])]))",
             "(ca: (cert: Inline(\"-----BEGIN CERTIFICATE-----\\nAAAA\\n-----END CERTIFICATE-----\\n\")))",
         ] {
             assert!(

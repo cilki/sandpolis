@@ -75,6 +75,26 @@ impl ToKey for UserName {
     }
 }
 
+impl config::UsersConfig {
+    /// Whether the global stratum server can reconcile these users into the
+    /// realm database, which it does at startup and refuses to start without.
+    ///
+    /// A realm config deserializes any string as a username, so this is where
+    /// one no login could ever name is caught.
+    pub fn check(&self) -> Result<()> {
+        for user in &self.users {
+            if user.username.validate().is_err() {
+                anyhow::bail!(
+                    "Invalid username in realm config: {:?} (a username is 4 to 32 \
+                     lowercase letters and digits)",
+                    user.username.0
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod test_user_name {
     use super::*;
@@ -191,6 +211,31 @@ mod test_user_name {
         assert_eq!(username.chars().count(), 8);
         assert!(username.starts_with("test"));
         assert!(username.ends_with("user"));
+    }
+
+    /// A realm config deserializes any string as a username, and `check` is
+    /// what finds the one the server would refuse to start on.
+    #[test]
+    fn test_users_config_check() {
+        let users = |names: &[&str]| config::UsersConfig {
+            users: names
+                .iter()
+                .map(|name| config::UserConfig {
+                    username: UserName(name.to_string()),
+                    email: None,
+                    phone: None,
+                    expiration: None,
+                    permissions: Vec::new(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        assert!(users(&[]).check().is_ok());
+        assert!(users(&["admin", "ops2"]).check().is_ok());
+
+        let error = users(&["admin", "bob.smith"]).check().unwrap_err().to_string();
+        assert!(error.contains("\"bob.smith\""), "{error}");
     }
 
     #[test]

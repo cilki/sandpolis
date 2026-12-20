@@ -259,6 +259,9 @@ impl RealmConfig {
         config.path = Some(path.to_path_buf());
         config.name = name;
         config.bootstrap()?;
+        // Reconciled into the realm database at startup, which a username no
+        // login could name stops cold.
+        config.user.check()?;
         Ok(())
     }
 

@@ -292,12 +292,14 @@ fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
 }
 
 /// What a client can tell about a config before the server has seen it: that
-/// it parses, and that the address in it is one.
+/// it parses, that the address in it is one, and that its usernames are.
 ///
 /// The server checks again, and further: it knows every subsystem it was built
 /// with, and where the certificates a config names would be read from.
 fn check_remote(contents: &str) -> Result<()> {
-    RealmConfig::parse(contents)?.server_url()?;
+    let config = RealmConfig::parse(contents)?;
+    config.server_url()?;
+    config.user.check()?;
     Ok(())
 }
 
@@ -579,6 +581,8 @@ mod test_edit {
             "(address: ",
             // Not a permission
             "(user: (users: [(username: \"admin\", permissions: [\"nonsense\"])]))",
+            // Not a username: the server would refuse to start on it
+            "(user: (users: [(username: \"Admin\", permissions: [\"*\"])]))",
             // A CA the server couldn't issue from
             "(ca: (cert: Path(\"missing.pem\"), key: Path(\"missing.key\")))",
         ] {
@@ -655,5 +659,6 @@ mod test_edit {
 
         assert!(check_remote("(address: ").is_err());
         assert!(check_remote("(address: \"not a host\")").is_err());
+        assert!(check_remote("(user: (users: [(username: \"bob.smith\")]))").is_err());
     }
 }
