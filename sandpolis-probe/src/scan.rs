@@ -284,13 +284,7 @@ fn arp_sweep(
             }
         };
 
-        let network = target.network.network();
-        let broadcast = target.network.broadcast();
-        let hosts: Vec<Ipv4Addr> = target
-            .network
-            .iter()
-            .filter(|host| *host != network && *host != broadcast && !skip.contains(host))
-            .collect();
+        let hosts = sweep_hosts(&target.network, skip);
 
         debug!(
             iface = %iface.name,
@@ -308,6 +302,25 @@ fn arp_sweep(
     live.sort_unstable();
     live.dedup();
     Ok(live)
+}
+
+/// The addresses in `network` worth asking about: all but its network and
+/// broadcast addresses and anything in `skip`.
+///
+/// A `/31` (RFC 3021) or `/32` has no network or broadcast address to leave
+/// out — every address in it is a host — so a configured `10.0.0.5/32` sweeps
+/// that one host rather than nothing.
+fn sweep_hosts(network: &Ipv4Network, skip: &HashSet<Ipv4Addr>) -> Vec<Ipv4Addr> {
+    let reserved = if network.prefix() >= 31 {
+        None
+    } else {
+        Some((network.network(), network.broadcast()))
+    };
+    network
+        .iter()
+        .filter(|host| reserved.is_none_or(|(net, bcast)| *host != net && *host != bcast))
+        .filter(|host| !skip.contains(host))
+        .collect()
 }
 
 /// The interface to sweep `target` from, with its MAC and the IPv4 address to
@@ -541,6 +554,33 @@ mod tests {
         assert_eq!(subnet_size(&"10.0.0.0/24".parse().unwrap()), 256);
         assert_eq!(subnet_size(&"10.0.0.0/30".parse().unwrap()), 4);
         assert_eq!(subnet_size(&"10.0.0.0/16".parse().unwrap()), 65536);
+    }
+
+    #[test]
+    fn sweep_hosts_leaves_out_network_and_broadcast() {
+        let hosts = sweep_hosts(&"10.0.0.0/30".parse().unwrap(), &HashSet::new());
+        assert_eq!(
+            hosts,
+            [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2)]
+        );
+
+        let skip = HashSet::from([Ipv4Addr::new(10, 0, 0, 1)]);
+        let hosts = sweep_hosts(&"10.0.0.0/30".parse().unwrap(), &skip);
+        assert_eq!(hosts, [Ipv4Addr::new(10, 0, 0, 2)]);
+    }
+
+    /// A single host or a point-to-point pair has no network or broadcast
+    /// address, so every address in it is swept.
+    #[test]
+    fn sweep_hosts_keeps_every_address_of_a_31_or_32() {
+        let hosts = sweep_hosts(&"10.0.0.5/32".parse().unwrap(), &HashSet::new());
+        assert_eq!(hosts, [Ipv4Addr::new(10, 0, 0, 5)]);
+
+        let hosts = sweep_hosts(&"10.0.0.4/31".parse().unwrap(), &HashSet::new());
+        assert_eq!(
+            hosts,
+            [Ipv4Addr::new(10, 0, 0, 4), Ipv4Addr::new(10, 0, 0, 5)]
+        );
     }
 
     const OURS: MacAddr = MacAddr(0x02, 0, 0, 0, 0, 0x01);
