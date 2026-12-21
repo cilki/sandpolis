@@ -107,6 +107,9 @@ pub async fn start(args: crate::cli::ServerArgs) -> Result<std::process::ExitCod
 
     write_realm_certs(&startup.endpoint_certs, options.database.storage.as_deref())?;
 
+    #[cfg(feature = "probe")]
+    resolve_probe_servers(&mut options)?;
+
     install_persist_callbacks(&options, &stratum);
 
     // What `sandpolis edit` reads and replaces when it is run against this
@@ -162,6 +165,39 @@ fn default_realm_url(options: &RuntimeOptions) -> anyhow::Result<sandpolis_serve
     }
 
     Ok(url)
+}
+
+/// Give every probe device a realm config declares without a `server` the URL
+/// of the realm it was declared in — the address the realm's certificates name.
+///
+/// The persist hook puts each device back into the realm its `server` names,
+/// and with several realms loaded it can't place one that names none. Left
+/// unresolved, a hand-written device would vanish from its file the first time
+/// any device was registered, deleted or discovered.
+#[cfg(feature = "probe")]
+fn resolve_probe_servers(options: &mut RuntimeOptions) -> Result<()> {
+    if options
+        .realms
+        .iter()
+        .all(|realm| realm.probe.devices.iter().all(|d| d.server.is_some()))
+    {
+        return Ok(());
+    }
+
+    let fallback = default_realm_url(options)?;
+    for realm in options.realms.iter_mut() {
+        let url = match realm.server_url()? {
+            Some(url) => url,
+            None => sandpolis_server::ServerUrl {
+                realm: realm.name.clone(),
+                ..fallback.clone()
+            },
+        };
+        for device in realm.probe.devices.iter_mut() {
+            device.server.get_or_insert_with(|| url.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Write out the realm cert for each realm this server brought up.
@@ -608,6 +644,70 @@ mod test_default_realm_url {
             _ => assert_eq!(url.host, "127.0.0.1"),
         }
         assert_eq!(url.port, options.listen.port());
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "probe"))]
+mod test_probe_persist {
+    use super::*;
+    use sandpolis_probe::RegisteredDevice;
+
+    /// With several realms loaded, a device written into a realm config
+    /// without a `server` survives the device list being persisted, in the
+    /// file it came from. The persist hook is process-wide and set once, so
+    /// this is the only test that installs it.
+    #[test]
+    fn hand_written_devices_stay_in_their_realm() -> Result<()> {
+        let dir = tempdir()?;
+        std::fs::write(
+            dir.path().join("alpha.realm.ron"),
+            "(address: \"alpha.example.com\", probe: (devices: [(name: \"cam\", ip: \"10.0.0.5\", wol: (mac_address: \"f4:4d:30:62:c0:45\"))]))",
+        )?;
+        std::fs::write(
+            dir.path().join("bravo.realm.ron"),
+            "(probe: (devices: [(name: \"nas\", ip: \"10.0.0.6\", wol: (mac_address: \"f4:4d:30:62:c0:46\"))]))",
+        )?;
+
+        let mut options = RuntimeOptions::embedded();
+        options.server_name = Some("gs.example.com".to_string());
+        options.realms = crate::config::RealmConfig::load_dir(dir.path())?;
+
+        resolve_probe_servers(&mut options)?;
+        install_persist_callbacks(&options, &sandpolis_server::ServerStratum::Global);
+
+        let gateway =
+            sandpolis_instance::InstanceId::random(sandpolis_instance::InstanceType::Server);
+        let devices: Vec<RegisteredDevice> = options
+            .merged_probe_config()
+            .devices
+            .into_iter()
+            .map(|device| RegisteredDevice {
+                id: sandpolis_probe::ProbeId::random(),
+                gateway,
+                device,
+            })
+            .collect();
+        sandpolis_probe::persist_devices(&devices);
+
+        for (realm, name, host) in [
+            ("alpha", "cam", "alpha.example.com"),
+            ("bravo", "nas", "gs.example.com"),
+        ] {
+            let config = crate::config::RealmConfig::parse(&std::fs::read_to_string(
+                dir.path().join(format!("{realm}.realm.ron")),
+            )?)?;
+            let [device] = config.probe.devices.as_slice() else {
+                panic!(
+                    "{realm} should keep exactly its own device: {:?}",
+                    config.probe.devices
+                );
+            };
+            assert_eq!(device.name.as_deref(), Some(name));
+            let server = device.server.as_ref().expect("the device names its server");
+            assert_eq!(server.host, host);
+            assert_eq!(server.realm.to_string(), realm);
+        }
         Ok(())
     }
 }
