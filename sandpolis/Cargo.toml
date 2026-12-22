@@ -47,6 +47,7 @@ sandpolis-snapshot = { path = "../sandpolis-snapshot", version = "0.0.1", option
 sandpolis-tunnel = { path = "../sandpolis-tunnel", version = "0.0.1", optional = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
+serde_ignored = "0.1.14"
 chrono = { workspace = true }
 strum = { workspace = true }
 tempfile = { workspace = true }

@@ -13,7 +13,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use tracing::debug;
+use tracing::{debug, warn};
 
 /// The filename suffix of a realm config, whose stem is the realm's name.
 pub const REALM_CONFIG_SUFFIX: &str = ".realm.ron";
@@ -154,6 +154,18 @@ fn ensure_still_synced(name: &RealmName, on_disk: &str) -> Result<()> {
     }
 }
 
+/// The [`RealmConfig`] sections of the subsystems this build was made without.
+const OMITTED_SECTIONS: &[&str] = &[
+    #[cfg(not(feature = "account"))]
+    "account",
+    #[cfg(not(feature = "inventory"))]
+    "inventory",
+    #[cfg(not(feature = "probe"))]
+    "probe",
+    #[cfg(not(feature = "tunnel"))]
+    "tunnel",
+];
+
 /// A realm as declared in a realm config, which the global stratum server reads
 /// at startup.
 ///
@@ -242,8 +254,15 @@ impl RealmConfig {
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))?;
 
-        let mut config = Self::parse(&contents, passphrase.as_ref())
+        let (mut config, omitted) = Self::parse_sections(&contents, passphrase.as_ref())
             .with_context(|| format!("Parsing {}", path.display()))?;
+        for section in omitted {
+            warn!(
+                path = %path.display(),
+                "The realm config has a `{section}` section, but this build has no {section} \
+                 subsystem; ignoring it"
+            );
+        }
 
         config.passphrase = passphrase;
         config.path = Some(path.to_path_buf());
@@ -257,11 +276,54 @@ impl RealmConfig {
     ///
     /// The result has no path or name, which come from the file rather than
     /// its contents, and doesn't remember the passphrase.
+    ///
+    /// A field the config doesn't have is an error, like malformed RON: serde
+    /// would otherwise skip it, so a misspelled or misplaced setting
+    /// (`user: (topt: true)`) would leave the default in force without a word,
+    /// and the next write-back would erase it from the file.
     pub fn parse(contents: &str, passphrase: Option<&Secret>) -> Result<Self> {
+        Ok(Self::parse_sections(contents, passphrase)?.0)
+    }
+
+    /// [`parse`](Self::parse), also returning the top-level sections that were
+    /// skipped because they belong to a subsystem this build doesn't have.
+    /// Those are expected of a config written for a fuller build, so they're
+    /// passed over rather than refused.
+    fn parse_sections(contents: &str, passphrase: Option<&Secret>) -> Result<(Self, Vec<String>)> {
         if contents.trim().is_empty() {
-            return Ok(Self::default());
+            return Ok((Self::default(), Vec::new()));
         }
-        Ok(ron_options().from_str(Unsealed::new(contents, passphrase)?.document())?)
+
+        struct Tracked<'a>(&'a mut Vec<String>);
+        impl<'de> serde::de::DeserializeSeed<'de> for Tracked<'_> {
+            type Value = RealmConfig;
+            fn deserialize<D>(self, deserializer: D) -> Result<RealmConfig, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                serde_ignored::deserialize(deserializer, |path| self.0.push(path.to_string()))
+            }
+        }
+
+        let mut ignored = Vec::new();
+        let unsealed = Unsealed::new(contents, passphrase)?;
+        let config = ron_options().from_str_seed(unsealed.document(), Tracked(&mut ignored))?;
+
+        let (omitted, unknown): (Vec<_>, Vec<_>) = ignored
+            .into_iter()
+            .partition(|path| OMITTED_SECTIONS.contains(&path.as_str()));
+        match unknown.as_slice() {
+            [] => Ok((config, omitted)),
+            [field] => bail!("Unknown field `{field}`"),
+            fields => bail!(
+                "Unknown fields {}",
+                fields
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
     }
 
     /// Whether a server would come up serving `contents` as the realm config
@@ -499,6 +561,55 @@ mod test_realm_config {
         std::fs::write(&path, "(address: ")?;
 
         assert!(RealmConfig::load(&path).is_err());
+        Ok(())
+    }
+
+    /// A setting the config doesn't have is refused with its full path, rather
+    /// than skipped so that the default silently stays in force.
+    #[test]
+    fn unknown_field_is_an_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("prod.realm.ron");
+
+        std::fs::write(&path, "(user: (topt: true))")?;
+        let error = format!("{:#}", RealmConfig::load(&path).unwrap_err());
+        assert!(error.contains("Unknown field `user.topt`"), "{error}");
+
+        std::fs::write(
+            &path,
+            "(adress: \"gs.example.com\", server: (scan: (enabled: false)))",
+        )?;
+        let error = format!("{:#}", RealmConfig::load(&path).unwrap_err());
+        assert!(
+            error.contains("Unknown fields `adress`, `server.scan`"),
+            "{error}"
+        );
+        Ok(())
+    }
+
+    /// A config holding encrypted secrets is held to the same: the fields are
+    /// checked once it's decrypted.
+    #[test]
+    fn unknown_field_beside_encrypted_secrets_is_an_error() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("sealedtypo.realm.ron");
+        std::fs::write(&path, "")?;
+        let passphrase = Some(Secret::new("correct horse".to_string()));
+
+        RealmConfig::load_with(&path, passphrase.clone())?
+            .store_ca("AAAA".into(), "BBBB".into())?;
+        let written = std::fs::read_to_string(&path)?;
+        assert!(written.contains("Encrypted("), "{written}");
+
+        std::fs::write(
+            &path,
+            written.replacen('(', "(adress: \"gs.example.com\",", 1),
+        )?;
+        let error = format!(
+            "{:#}",
+            RealmConfig::load_with(&path, passphrase).unwrap_err()
+        );
+        assert!(error.contains("Unknown field `adress`"), "{error}");
         Ok(())
     }
 
