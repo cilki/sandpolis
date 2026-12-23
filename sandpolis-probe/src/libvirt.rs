@@ -44,6 +44,8 @@ async fn run_virsh(config: &LibvirtProbeConfig, args: &[&str]) -> Result<String>
         .arg(&uri)
         .arg("--quiet")
         .args(args)
+        // Domain states are translated otherwise.
+        .env("LC_ALL", "C")
         .output()
         .await
         .context("failed to execute virsh (is libvirt installed?)")?;
@@ -58,71 +60,73 @@ async fn run_virsh(config: &LibvirtProbeConfig, args: &[&str]) -> Result<String>
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-/// Parse `virsh list --all` output into domains.
+/// Parse `virsh list --uuid --name` output into `(uuid, name)` pairs.
 ///
-/// Each line is `<id> <name> <state...>` where id is `-` for inactive domains
-/// and the state text may contain spaces ("shut off"). With `--quiet` there is
-/// no header, but tolerate one anyway.
-fn parse_list(output: &str) -> Vec<DomainInfo> {
+/// Each line is the UUID followed by the name, which is everything up to the
+/// end of the line because a domain name may contain spaces.
+fn parse_list(output: &str) -> Vec<(String, String)> {
     output
         .lines()
-        .map(str::trim)
-        .filter(|line| {
-            !line.is_empty() && !line.starts_with("Id") && !line.chars().all(|c| c == '-')
-        })
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            let _id = parts.next()?;
-            let name = parts.next()?.to_string();
-            let state = parts.collect::<Vec<_>>().join(" ");
-            Some(DomainInfo {
-                name,
-                uuid: None,
-                state: match state.as_str() {
-                    "running" => ServiceState::Running,
-                    "paused" => ServiceState::Paused,
-                    "shut off" => ServiceState::Stopped,
-                    _ => ServiceState::Other,
-                },
-                status: Some(state),
-            })
-        })
+        .filter_map(|line| line.trim().split_once(' '))
+        .map(|(uuid, name)| (uuid.to_string(), name.trim().to_string()))
         .collect()
 }
 
 /// All domains the daemon knows, running or not.
 pub async fn list(config: &LibvirtProbeConfig) -> Result<Vec<DomainInfo>> {
-    let output = run_virsh(config, &["list", "--all"]).await?;
-    let mut domains = parse_list(&output);
-    for domain in &mut domains {
-        // Best-effort; the name is what actions address anyway.
-        if let Ok(uuid) = run_virsh(config, &["domuuid", &domain.name]).await {
-            let uuid = uuid.trim();
-            if !uuid.is_empty() {
-                domain.uuid = Some(uuid.to_string());
-            }
-        }
+    // The default table can't be told apart into columns once a name has spaces
+    // in it, so the states are asked for separately.
+    let output = run_virsh(config, &["list", "--all", "--uuid", "--name"]).await?;
+    let mut domains = Vec::new();
+    for (uuid, name) in parse_list(&output) {
+        // Best-effort; the domain may have gone away since it was listed.
+        let status = run_virsh(config, &["domstate", "--domain", &uuid])
+            .await
+            .ok()
+            .map(|state| state.trim().to_string());
+        domains.push(DomainInfo {
+            name,
+            uuid,
+            state: match status.as_deref() {
+                Some("running") => ServiceState::Running,
+                Some("paused") => ServiceState::Paused,
+                Some("shut off") => ServiceState::Stopped,
+                _ => ServiceState::Other,
+            },
+            status,
+        });
     }
     Ok(domains)
 }
 
-pub async fn start(config: &LibvirtProbeConfig, name: &str) -> Result<()> {
-    run_virsh(config, &["start", name]).await.map(|_| ())
+// `domain` below is a UUID or a name. It comes from a client, so it's always
+// passed as the value of `--domain`, where virsh won't read it as an option.
+
+pub async fn start(config: &LibvirtProbeConfig, domain: &str) -> Result<()> {
+    run_virsh(config, &["start", "--domain", domain])
+        .await
+        .map(|_| ())
 }
 
 /// Request a graceful shutdown. The domain may take a while to comply; callers
 /// re-list to observe progress.
-pub async fn shutdown(config: &LibvirtProbeConfig, name: &str) -> Result<()> {
-    run_virsh(config, &["shutdown", name]).await.map(|_| ())
+pub async fn shutdown(config: &LibvirtProbeConfig, domain: &str) -> Result<()> {
+    run_virsh(config, &["shutdown", "--domain", domain])
+        .await
+        .map(|_| ())
 }
 
 /// Pull the plug.
-pub async fn destroy(config: &LibvirtProbeConfig, name: &str) -> Result<()> {
-    run_virsh(config, &["destroy", name]).await.map(|_| ())
+pub async fn destroy(config: &LibvirtProbeConfig, domain: &str) -> Result<()> {
+    run_virsh(config, &["destroy", "--domain", domain])
+        .await
+        .map(|_| ())
 }
 
-pub async fn reboot(config: &LibvirtProbeConfig, name: &str) -> Result<()> {
-    run_virsh(config, &["reboot", name]).await.map(|_| ())
+pub async fn reboot(config: &LibvirtProbeConfig, domain: &str) -> Result<()> {
+    run_virsh(config, &["reboot", "--domain", domain])
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]
@@ -170,21 +174,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_quiet_list_output() {
-        let domains = parse_list(" 1    test    running\n -    vm2     shut off\n");
-        assert_eq!(domains.len(), 2);
-        assert_eq!(domains[0].name, "test");
-        assert_eq!(domains[0].state, ServiceState::Running);
-        assert_eq!(domains[1].name, "vm2");
-        assert_eq!(domains[1].state, ServiceState::Stopped);
-        assert_eq!(domains[1].status.as_deref(), Some("shut off"));
-    }
-
-    #[test]
-    fn parses_headered_list_output() {
-        let output = " Id   Name   State\n----------------------\n 1    test   running\n";
-        let domains = parse_list(output);
-        assert_eq!(domains.len(), 1);
-        assert_eq!(domains[0].name, "test");
+    fn domain_names_keep_their_spaces() {
+        let domains = parse_list(
+            "11111111-1111-1111-1111-111111111111 web                           \n\
+             22222222-2222-2222-2222-222222222222 Windows 11 Pro\n\n",
+        );
+        assert_eq!(
+            domains,
+            [
+                ("11111111-1111-1111-1111-111111111111", "web"),
+                ("22222222-2222-2222-2222-222222222222", "Windows 11 Pro"),
+            ]
+            .map(|(uuid, name)| (uuid.to_string(), name.to_string()))
+        );
     }
 }

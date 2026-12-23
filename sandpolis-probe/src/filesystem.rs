@@ -289,13 +289,13 @@ mod server {
         if matches!(op, ProbeFsOp::Enumerate) {
             return match enumerate(device_id, protocol).await {
                 Ok(shares) => ProbeFsResponse::Shares(shares),
-                Err(e) => ProbeFsResponse::Failed(e.to_string()),
+                Err(e) => ProbeFsResponse::Failed(format!("{e:#}")),
             };
         }
 
         let fs = match open(device_id, protocol).await {
             Ok(fs) => fs,
-            Err(e) => return ProbeFsResponse::Failed(e.to_string()),
+            Err(e) => return ProbeFsResponse::Failed(format!("{e:#}")),
         };
 
         let result = match &op {
@@ -333,7 +333,7 @@ mod server {
                 // The mount may be what's broken, so don't hand it to the next
                 // request.
                 evict(device_id, protocol).await;
-                ProbeFsResponse::Failed(e.to_string())
+                ProbeFsResponse::Failed(format!("{e:#}"))
             }
         }
     }

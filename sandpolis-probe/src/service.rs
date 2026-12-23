@@ -53,9 +53,10 @@ pub struct ContainerInfo {
 /// One libvirt domain on a device.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainInfo {
-    /// Domain name; virsh addresses domains by it.
     pub name: String,
-    pub uuid: Option<String>,
+    /// What to address the domain by: virsh takes a name as well, but reads one
+    /// that is a number as a domain id first.
+    pub uuid: String,
     pub state: ServiceState,
     /// Raw virsh state text, e.g. "shut off".
     pub status: Option<String>,
@@ -193,7 +194,7 @@ mod server {
             )),
         };
 
-        result.unwrap_or_else(|e| ProbeServiceResponse::Failed(e.to_string()))
+        result.unwrap_or_else(|e| ProbeServiceResponse::Failed(format!("{e:#}")))
     }
 
     /// Server side of the probe service stream.

@@ -401,7 +401,7 @@ mod probe {
                                 ServiceRow {
                                     device_id,
                                     protocol,
-                                    id: domain.name.clone(),
+                                    id: domain.uuid.clone(),
                                     label: domain.name.clone(),
                                     state: domain.state,
                                     status: domain.status.clone(),
@@ -419,7 +419,7 @@ mod probe {
     struct ServiceRow {
         device_id: u64,
         protocol: ProbeType,
-        /// What actions address: container id or domain name.
+        /// What actions address: container id or domain UUID.
         id: String,
         label: String,
         state: ServiceState,
