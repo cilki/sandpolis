@@ -131,6 +131,9 @@ Several can go in the same binary, which is what the demo image below does:
 cargo install sandpolis --features server,agent,client
 ```
 
+A binary with the `server` feature links libvirt, so building one needs its
+headers (`libvirt-dev` on Debian) and running one needs `libvirt.so`.
+
 As an added benefit for this installation method, you can also drop the
 subsystems you don't need. For example, a client with support for remote
 desktop and nothing else:

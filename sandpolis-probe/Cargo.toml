@@ -32,6 +32,8 @@ tokio-util = { workspace = true, optional = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
+# Links libvirt.so. 0.5.0 pins a libc older than sysinfo needs.
+virt = { version = "0.4.3", optional = true }
 vnc = { version = "0.4", optional = true }
 
 # GUI dependencies
@@ -47,6 +49,7 @@ ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
 ron = { workspace = true }
+tempfile = { workspace = true }
 # SMB timestamps are `time` values; the unit tests build them directly.
 time = { workspace = true, features = ["macros"] }
 
@@ -67,6 +70,7 @@ server = [
   "dep:nfs3_client",
   "dep:smb",
   "dep:smb-rpc",
+  "dep:virt",
   "dep:rups",
   "dep:vnc",
   "dep:russh",

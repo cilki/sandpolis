@@ -51,7 +51,7 @@ rec {
     libinput
     # sandpolis-snapshot's server store shells out to qemu-img for qcow2 work
     qemu-utils
-    # sandpolis-probe's libvirt probe shells out to virsh
+    # sandpolis-probe's libvirt probe links libvirt
     libvirt
   ];
 
@@ -68,7 +68,7 @@ rec {
   # links openssl (the `openssl` crate is only a dev-dependency), and anything
   # that did would be picked up from the binary's RUNPATH anyway.
   # `qemu-utils` provides the `qemu-img` binary the snapshot store shells out to,
-  # and `libvirt` the `virsh` binary the libvirt probe shells out to.
+  # and `libvirt` the library the libvirt probe links.
   runtimeServer = runtimeBase ++ [ udev qemu-utils libvirt ];
 
   runtimeAgent = runtimeServer ++ [

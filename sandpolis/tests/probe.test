@@ -58,7 +58,7 @@ testJsonReportsUnimplemented() {
 }
 
 ## The mock hypervisor ships one running domain named "test", and listing it
-## exercises the whole path: client → server → virsh.
+## exercises the whole path: client → server → libvirt.
 testLibvirtListShowsTestDomain() {
 	writeProbeConfig
 	startServer
@@ -68,8 +68,8 @@ testLibvirtListShowsTestDomain() {
 		jq -e '.status == "ok" and .domains[0].name == "test" and .domains[0].state == "Running"'
 }
 
-## Stop and restart must reach virsh and answer with a fresh domain list. The
-## mock hypervisor forgets state between virsh processes, so the assertions stay
+## Stop and restart must reach libvirt and answer with a fresh domain list. The
+## mock hypervisor forgets state between connections, so the assertions stay
 ## on the command succeeding rather than the state sticking.
 testLibvirtStopAndRestartReportOk() {
 	writeProbeConfig

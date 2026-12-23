@@ -1,7 +1,7 @@
 //! A protocol-agnostic service interface over probe devices.
 //!
 //! The health subsystem drives this; everything underneath — the Docker API,
-//! virsh — is the probe subsystem's business. A caller names a device and one of
+//! libvirt — is the probe subsystem's business. A caller names a device and one of
 //! its service protocols and gets its service instances (containers or virtual
 //! machines) back, along with start/stop/restart controls.
 //!
@@ -54,11 +54,10 @@ pub struct ContainerInfo {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DomainInfo {
     pub name: String,
-    /// What to address the domain by: virsh takes a name as well, but reads one
-    /// that is a number as a domain id first.
+    /// What to address the domain by. A name works as well.
     pub uuid: String,
     pub state: ServiceState,
-    /// Raw virsh state text, e.g. "shut off".
+    /// What libvirt calls the state, e.g. "shut off".
     pub status: Option<String>,
 }
 
@@ -69,9 +68,9 @@ pub enum ProbeServiceOp {
     Start {
         id: String,
     },
-    /// Stop a service. For libvirt, `force` powers the domain off (`virsh
-    /// destroy`) instead of requesting a graceful shutdown; Docker always stops
-    /// gracefully with a timeout and ignores it.
+    /// Stop a service. For libvirt, `force` powers the domain off instead of
+    /// requesting a graceful shutdown; Docker always stops gracefully with a
+    /// timeout and ignores it.
     Stop {
         id: String,
         force: bool,
