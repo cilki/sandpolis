@@ -103,7 +103,9 @@ pub enum AnyLocator {
 impl AnyLocator {
     pub fn new(config: &LocationConfig) -> Self {
         match config.service {
-            LocationService::IpApi => Self::IpApi(ip_api::IpApiLocator::new(config.key.clone())),
+            LocationService::IpApi => Self::IpApi(ip_api::IpApiLocator::new(
+                config.key.clone().map(|key| key.into_inner()),
+            )),
             LocationService::KeyCdn => Self::KeyCdn(key_cdn::KeyCdnLocator::new()),
         }
     }

@@ -694,9 +694,10 @@ mod test_probe_persist {
             ("alpha", "cam", "alpha.example.com"),
             ("bravo", "nas", "gs.example.com"),
         ] {
-            let config = crate::config::RealmConfig::parse(&std::fs::read_to_string(
-                dir.path().join(format!("{realm}.realm.ron")),
-            )?)?;
+            let config = crate::config::RealmConfig::parse(
+                &std::fs::read_to_string(dir.path().join(format!("{realm}.realm.ron")))?,
+                None,
+            )?;
             let [device] = config.probe.devices.as_slice() else {
                 panic!(
                     "{realm} should keep exactly its own device: {:?}",

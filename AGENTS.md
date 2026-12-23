@@ -151,6 +151,18 @@ sandpolis edit ./data/default.realm.ron
 sandpolis edit --realm ./ops.realm.pem
 ```
 
+Secrets in a realm config (`roniker::Secret` fields: an inline CA key and
+`server.location.key`) are written `Plaintext("..")` or `Encrypted("..")`. The
+passphrase comes from `$S7S_REALM_PASSPHRASE` and nowhere else. With it set, a
+server decrypts the config on load and encrypts every secret when it writes the
+file back, and `sandpolis edit` shows them in plaintext and saves them encrypted
+(on the client's side, so the passphrase never travels). Without it, plaintext
+secrets work and stay plaintext, and a config holding encrypted ones doesn't
+load. All secrets in one file share the passphrase. A new secret field has to be
+serialized with `realm::config::serialize_secret` (or `serialize_secret_option`),
+because `Secret` alone serializes as a placeholder and the write-back would lose
+the value.
+
 The stream answers a logged-in user holding `server:config` and nobody else —
 not an agent, not a client of a realm without users, both of which the stream
 permission gate lets through — and always with the config of the realm the

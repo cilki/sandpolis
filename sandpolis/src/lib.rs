@@ -19,6 +19,7 @@ pub mod config;
 pub mod edit;
 #[cfg(feature = "client")]
 pub mod lsp;
+mod secrets;
 #[cfg(feature = "server")]
 pub mod server;
 

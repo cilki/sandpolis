@@ -13053,6 +13053,7 @@ dependencies = [
  "rand 0.10.4",
  "regex",
  "reqwest 0.13.5",
+ "roniker 0.7.0",
  "sandpolis-instance",
  "sandpolis-macros",
  "serde",

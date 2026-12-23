@@ -1,7 +1,11 @@
+use crate::secrets::{Unsealed, passphrase};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use roniker::Secret;
 use sandpolis_instance::realm::RealmName;
-use sandpolis_instance::realm::config::{CaConfig, CertSource, RealmBootstrap, ron_options};
+use sandpolis_instance::realm::config::{
+    CaConfig, CertSource, KeySource, RealmBootstrap, ron_options,
+};
 use sandpolis_instance::realm::url::ServerUrl;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -165,6 +169,10 @@ pub struct RealmConfig {
     #[serde(skip)]
     path: Option<PathBuf>,
 
+    /// Decrypts the secrets in the file, and encrypts them on write-back.
+    #[serde(skip)]
+    passphrase: Option<Secret>,
+
     /// The realm's name, taken from the filename rather than the contents so a
     /// file can't claim to be a realm it isn't.
     #[serde(skip)]
@@ -212,7 +220,17 @@ impl RealmConfig {
     /// case and yields defaults. Malformed RON is an error rather than a blank
     /// file, so a typo never causes the CA to be silently regenerated over
     /// working configuration.
+    ///
+    /// Encrypted secrets are decrypted with the passphrase in
+    /// [`PASSPHRASE_VAR`](crate::secrets::PASSPHRASE_VAR).
     pub fn load<P>(path: P) -> Result<Self>
+    where
+        P: AsRef<Path>,
+    {
+        Self::load_with(path, passphrase()?)
+    }
+
+    pub(crate) fn load_with<P>(path: P, passphrase: Option<Secret>) -> Result<Self>
     where
         P: AsRef<Path>,
     {
@@ -224,9 +242,10 @@ impl RealmConfig {
         let contents =
             std::fs::read_to_string(path).with_context(|| format!("Reading {}", path.display()))?;
 
-        let mut config =
-            Self::parse(&contents).with_context(|| format!("Parsing {}", path.display()))?;
+        let mut config = Self::parse(&contents, passphrase.as_ref())
+            .with_context(|| format!("Parsing {}", path.display()))?;
 
+        config.passphrase = passphrase;
         config.path = Some(path.to_path_buf());
         config.name = name;
         record_synced(&config.name, path, &contents);
@@ -237,12 +256,12 @@ impl RealmConfig {
     /// whitespace) is the defaults.
     ///
     /// The result has no path or name, which come from the file rather than
-    /// its contents.
-    pub fn parse(contents: &str) -> Result<Self> {
+    /// its contents, and doesn't remember the passphrase.
+    pub fn parse(contents: &str, passphrase: Option<&Secret>) -> Result<Self> {
         if contents.trim().is_empty() {
             return Ok(Self::default());
         }
-        Ok(ron_options().from_str(contents)?)
+        Ok(ron_options().from_str(Unsealed::new(contents, passphrase)?.document())?)
     }
 
     /// Whether a server would come up serving `contents` as the realm config
@@ -252,10 +271,10 @@ impl RealmConfig {
     /// This is what an edit is held to before it replaces a config. It goes as
     /// far as [`bootstrap`](Self::bootstrap), so a CA that names a certificate
     /// file that isn't there is caught here rather than at the next start.
-    pub fn check(path: &Path, contents: &str) -> Result<()> {
+    pub fn check(path: &Path, contents: &str, passphrase: Option<&Secret>) -> Result<()> {
         let name = realm_of(path)?;
 
-        let mut config = Self::parse(contents)?;
+        let mut config = Self::parse(contents, passphrase)?;
         config.path = Some(path.to_path_buf());
         config.name = name;
         config.bootstrap()?;
@@ -333,6 +352,12 @@ impl RealmConfig {
         self.path.as_deref()
     }
 
+    /// The passphrase this was loaded with.
+    #[cfg(feature = "server")]
+    pub(crate) fn passphrase(&self) -> Option<&Secret> {
+        self.passphrase.as_ref()
+    }
+
     /// The address certificates minted for this realm will name.
     pub fn server_url(&self) -> Result<Option<ServerUrl>> {
         let Some(address) = self.address.as_ref() else {
@@ -371,49 +396,6 @@ impl RealmConfig {
         })
     }
 
-    /// Write the realm config back to where it was loaded from.
-    ///
-    /// Acquires an exclusive advisory lock for the duration of the write so
-    /// concurrent `sandpolis` processes can't clobber each other. The lock is
-    /// released when the file handle is dropped.
-    pub fn save(&self) -> Result<()> {
-        let Some(path) = &self.path else {
-            return Ok(());
-        };
-        if is_read_only(&self.name) {
-            return Err(manual_edit_error(&self.name));
-        }
-
-        debug!(path = %path.display(), "Saving realm config");
-
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        let contents = ron_options().to_string_pretty(self, ron::ser::PrettyConfig::default())?;
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-
-        FileExt::lock_exclusive(&file)?;
-
-        let mut on_disk = String::new();
-        file.read_to_string(&mut on_disk)?;
-        ensure_still_synced(&self.name, &on_disk)?;
-
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        record_synced(&self.name, path, &contents);
-
-        Ok(())
-    }
-
     /// Read-modify-write the on-disk realm config under an exclusive lock.
     ///
     /// Re-reads the file from disk after acquiring the lock so the closure
@@ -428,6 +410,7 @@ impl RealmConfig {
             bail!("Realm config has no associated file path");
         };
         let name = self.name.clone();
+        let passphrase = self.passphrase.clone();
         if is_read_only(&name) {
             return Err(manual_edit_error(&name));
         }
@@ -448,18 +431,22 @@ impl RealmConfig {
         let mut buf = String::new();
         file.read_to_string(&mut buf)?;
         ensure_still_synced(&name, &buf)?;
+        let unsealed = Unsealed::new(&buf, passphrase.as_ref())
+            .with_context(|| format!("Decrypting {}", path.display()))?;
         if !buf.trim().is_empty() {
             *self = ron_options()
-                .from_str(&buf)
+                .from_str(unsealed.document())
                 .with_context(|| format!("Parsing {}", path.display()))?;
         }
-        // The path and name aren't serialized, so restore them after the reload.
+        // These aren't serialized, so restore them after the reload.
         self.path = Some(path);
         self.name = name;
+        self.passphrase = passphrase;
 
         f(self)?;
 
-        let contents = ron_options().to_string_pretty(self, ron::ser::PrettyConfig::default())?;
+        let contents = unsealed
+            .seal(&ron_options().to_string_pretty(self, ron::ser::PrettyConfig::default())?)?;
         file.set_len(0)?;
         file.seek(SeekFrom::Start(0))?;
         file.write_all(contents.as_bytes())?;
@@ -477,7 +464,7 @@ impl RealmConfig {
         self.modify(|config| {
             config.ca = Some(CaConfig {
                 cert: CertSource::Inline(cert_pem.clone()),
-                key: Some(CertSource::Inline(key_pem.clone())),
+                key: Some(KeySource::Inline(Secret::new(key_pem.clone()))),
             });
             Ok(())
         })
@@ -683,7 +670,7 @@ mod test_realm_config {
 
         let reloaded = RealmConfig::load(&path)?;
         let ca = reloaded.ca.expect("the CA was written back");
-        assert_eq!(ca.key, Some(CertSource::Inline("BBBB".into())));
+        assert_eq!(ca.key, Some(KeySource::Inline(Secret::new("BBBB".into()))));
         assert_eq!(reloaded.user.users[0].username, "admin".parse()?);
         Ok(())
     }
@@ -700,5 +687,86 @@ mod test_realm_config {
         std::fs::write(&path, r#"(user: (users: [(username: ("admin"))]))"#)?;
         assert!(RealmConfig::load(&path).is_err());
         Ok(())
+    }
+
+    /// With a passphrase, the CA key and every other secret is encrypted on
+    /// write-back, and loads again. A later write leaves the ciphertext of the
+    /// secrets it didn't touch alone.
+    #[test]
+    fn write_back_encrypts_secrets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("encrypted.realm.ron");
+        std::fs::write(&path, r#"(server: (location: (key: Plaintext("ap1k3y"))))"#)?;
+        let passphrase = Secret::new("correct horse".to_string());
+
+        let mut config = RealmConfig::load_with(&path, Some(passphrase.clone()))?;
+        config.store_ca("AAAA".into(), "BBBB".into())?;
+
+        let written = std::fs::read_to_string(&path)?;
+        assert!(!written.contains("BBBB"), "{written}");
+        assert!(!written.contains("ap1k3y"), "{written}");
+        assert!(written.contains(r#"cert: Inline("AAAA")"#), "{written}");
+        assert!(written.contains("key: Inline(Encrypted("), "{written}");
+
+        let mut reloaded = RealmConfig::load_with(&path, Some(passphrase.clone()))?;
+        let expected = Some(KeySource::Inline(Secret::new("BBBB".into())));
+        assert_eq!(reloaded.ca.as_ref().expect("a CA").key, expected);
+        assert_eq!(
+            reloaded.server.location.key,
+            Some(Secret::new("ap1k3y".into()))
+        );
+
+        reloaded.modify(|c| {
+            c.address = Some("gs.example.com".into());
+            Ok(())
+        })?;
+        let rewritten = std::fs::read_to_string(&path)?;
+        let encrypted = |document: &str| -> Vec<String> {
+            document
+                .lines()
+                .filter(|line| line.contains("Encrypted("))
+                .map(String::from)
+                .collect()
+        };
+        assert_eq!(encrypted(&rewritten).len(), 2, "{rewritten}");
+        assert_eq!(encrypted(&rewritten), encrypted(&written));
+
+        // It takes the passphrase to load, and the error says how to give it.
+        let error = format!("{:#}", RealmConfig::load_with(&path, None).unwrap_err());
+        assert!(error.contains("$S7S_REALM_PASSPHRASE"), "{error}");
+        let wrong = Some(Secret::new("battery staple".to_string()));
+        assert!(RealmConfig::load_with(&path, wrong).is_err());
+        Ok(())
+    }
+
+    /// Without a passphrase, secrets are written back as the plaintext they
+    /// are, not as the placeholder a secret serializes as on its own.
+    #[test]
+    fn write_back_without_a_passphrase_keeps_plaintext() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plaintext.realm.ron");
+        std::fs::write(&path, r#"(server: (location: (key: Plaintext("ap1k3y"))))"#)?;
+
+        RealmConfig::load_with(&path, None)?.store_ca("AAAA".into(), "BBBB".into())?;
+
+        let written = std::fs::read_to_string(&path)?;
+        assert!(
+            written.contains(r#"key: Inline(Plaintext("BBBB"))"#),
+            "{written}"
+        );
+        assert!(written.contains(r#"key: Plaintext("ap1k3y")"#), "{written}");
+        Ok(())
+    }
+
+    /// The CA key a config from before it was a secret holds is refused, with
+    /// an error that says how to write it.
+    #[test]
+    fn a_bare_ca_key_is_refused() {
+        let error =
+            RealmConfig::parse(r#"(ca: (cert: Inline("AAAA"), key: Inline("BBBB")))"#, None)
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("Plaintext(\"...\")"), "{error}");
+        assert!(!error.contains("BBBB"), "{error}");
     }
 }

@@ -16,13 +16,19 @@
 //!   over the realm config stream. That takes a logged-in user holding
 //!   `server:config`.
 //!
+//! The copy has every secret in plaintext, and what is saved has every secret
+//! encrypted, given the passphrase in `$S7S_REALM_PASSPHRASE`. The server's
+//! copy is decrypted and encrypted on this side: the passphrase is never sent.
+//!
 //! Either way the running server keeps the realm it started with: a realm is
 //! fixed at startup, so the change applies at the next start.
 
 use crate::config::{REALM_CONFIG_SUFFIX, RealmConfig};
+use crate::secrets::{PASSPHRASE_VAR, Unsealed, passphrase};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
 use roniker::editor::{Editor, LanguageServer};
+use roniker::{Secret, secret};
 use std::fs::OpenOptions;
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -185,6 +191,33 @@ fn revise(
     }
 }
 
+/// Whether to save a config that was left as it was, to encrypt the secrets
+/// it holds in plaintext: `original` has some, there is a passphrase to encrypt
+/// them with, and the user wants to.
+fn encrypt_unchanged(
+    original: &str,
+    passphrase: Option<&Secret>,
+    operator: &mut dyn Operator,
+) -> bool {
+    passphrase.is_some()
+        && secret::has_plaintext(original)
+        && operator.confirm(
+            "The config was not changed, but it holds secrets in plaintext. Encrypt them?",
+            true,
+        )
+}
+
+/// Point out secrets in `saved` that were left in plaintext for want of a
+/// passphrase.
+fn warn_plaintext(saved: &str) {
+    if secret::has_plaintext(saved) {
+        eprintln!(
+            "Its secrets are in plaintext. To encrypt them, set ${PASSPHRASE_VAR} here and \
+             where the server runs, and edit it again."
+        );
+    }
+}
+
 /// An edit that could not be saved: keep the draft, and say where it is.
 fn unsaved(draft: Draft, reason: anyhow::Error) -> anyhow::Error {
     let kept = draft.keep();
@@ -227,10 +260,14 @@ fn write_file(path: &Path, expected: Option<&str>, contents: &str) -> Result<boo
 
 /// Edit the realm config at `path`, which is created if it isn't there.
 pub fn edit_file(path: &Path) -> Result<ExitCode> {
-    edit_file_as(path, &mut Console::new()?)
+    edit_file_as(path, passphrase()?.as_ref(), &mut Console::new()?)
 }
 
-fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
+fn edit_file_as(
+    path: &Path,
+    passphrase: Option<&Secret>,
+    operator: &mut dyn Operator,
+) -> Result<ExitCode> {
     // The name is the realm, and a file named any other way is one no server
     // reads, so say so before the editor comes up rather than after.
     let realm = crate::config::realm_of(path)?;
@@ -251,14 +288,28 @@ fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
         Err(e) => return Err(e).with_context(|| format!("Reading {}", path.display())),
     };
 
-    let draft = Draft::new(&format!("{realm}{REALM_CONFIG_SUFFIX}"), &original)?;
-    let check = |contents: &str| RealmConfig::check(path, contents);
-    let Some(edited) = revise(&draft, &original, operator, &check)? else {
-        println!("No changes.");
-        return Ok(ExitCode::SUCCESS);
+    let unsealed = Unsealed::new(&original, passphrase)?;
+    let draft = Draft::new(
+        &format!("{realm}{REALM_CONFIG_SUFFIX}"),
+        unsealed.document(),
+    )?;
+    let check = |contents: &str| RealmConfig::check(path, contents, passphrase);
+    let edited = match revise(&draft, unsealed.document(), operator, &check)? {
+        Some(edited) => edited,
+        None if encrypt_unchanged(&original, passphrase, operator) => {
+            unsealed.document().to_string()
+        }
+        None => {
+            println!("No changes.");
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+    let sealed = match unsealed.seal(&edited) {
+        Ok(sealed) => sealed,
+        Err(e) => return Err(unsaved(draft, e)),
     };
 
-    let saved = match write_file(path, Some(&original), &edited) {
+    let saved = match write_file(path, Some(&original), &sealed) {
         Ok(true) => Ok(()),
         // The server writes its own state back into this file, so it can move
         // while the editor is open.
@@ -270,7 +321,7 @@ fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
                 ),
                 false,
             ) {
-                write_file(path, None, &edited).map(|_| ())
+                write_file(path, None, &sealed).map(|_| ())
             } else {
                 Err(anyhow::anyhow!(
                     "{} changed on disk while it was open",
@@ -288,6 +339,7 @@ fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
         "Saved {}. A server already running on it applies the change at its next start.",
         path.display()
     );
+    warn_plaintext(&sealed);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -296,8 +348,8 @@ fn edit_file_as(path: &Path, operator: &mut dyn Operator) -> Result<ExitCode> {
 ///
 /// The server checks again, and further: it knows every subsystem it was built
 /// with, and where the certificates a config names would be read from.
-fn check_remote(contents: &str) -> Result<()> {
-    let config = RealmConfig::parse(contents)?;
+fn check_remote(contents: &str, passphrase: Option<&Secret>) -> Result<()> {
+    let config = RealmConfig::parse(contents, passphrase)?;
     config.server_url()?;
     config.user.check()?;
     Ok(())
@@ -330,13 +382,23 @@ pub async fn edit_remote() -> Result<ExitCode> {
     };
     use std::time::Duration;
 
+    let passphrase = passphrase()?;
+    let passphrase = passphrase.as_ref();
+
     let connection = sandpolis_client::sync::require_connection(Duration::from_secs(30)).await?;
     let server = sandpolis_client::sync::primary_server_url()
         .map(|url| url.to_string())
         .unwrap_or_else(|| "the server".into());
 
     let (realm, mut base) = read_remote(&connection, &server).await?;
-    let draft = Draft::new(&format!("{realm}{REALM_CONFIG_SUFFIX}"), &base)?;
+    // Decrypting and encrypting take about a second a secret, by design.
+    let unseal =
+        |contents: &str| tokio::task::block_in_place(|| Unsealed::new(contents, passphrase));
+    let mut unsealed = unseal(&base)?;
+    let draft = Draft::new(
+        &format!("{realm}{REALM_CONFIG_SUFFIX}"),
+        unsealed.document(),
+    )?;
     let mut console = Console::new()?;
 
     // The editor and the prompts hold this thread for as long as the user
@@ -346,8 +408,17 @@ pub async fn edit_remote() -> Result<ExitCode> {
     };
 
     loop {
-        let revised =
-            tokio::task::block_in_place(|| revise(&draft, &base, &mut console, &check_remote))?;
+        let revised = tokio::task::block_in_place(|| {
+            let check = |contents: &str| check_remote(contents, passphrase);
+            anyhow::Ok(
+                match revise(&draft, unsealed.document(), &mut console, &check)? {
+                    None if encrypt_unchanged(&base, passphrase, &mut console) => {
+                        Some(unsealed.document().to_string())
+                    }
+                    revised => revised,
+                },
+            )
+        })?;
         let Some(edited) = revised else {
             println!("No changes.");
             return Ok(ExitCode::SUCCESS);
@@ -357,9 +428,13 @@ pub async fn edit_remote() -> Result<ExitCode> {
         // What comes out is why it wasn't saved, or nothing when the answer is
         // to go back to the editor.
         let failure = loop {
+            let sealed = match tokio::task::block_in_place(|| unsealed.seal(&edited)) {
+                Ok(sealed) => sealed,
+                Err(e) => break Some(e),
+            };
             let write = Request::Write {
                 base: base.clone(),
-                contents: edited.clone(),
+                contents: sealed.clone(),
             };
             match request(&connection, write).await {
                 Ok(Response::Written) => {
@@ -367,6 +442,7 @@ pub async fn edit_remote() -> Result<ExitCode> {
                         "Saved the config of realm {realm} on {server}. The server \
                          applies it at its next start."
                     );
+                    warn_plaintext(&sealed);
                     return Ok(ExitCode::SUCCESS);
                 }
                 // The server knows more than `check_remote` does, so this is
@@ -394,7 +470,13 @@ pub async fn edit_remote() -> Result<ExitCode> {
                     }
                     // Whatever it reads now is what gets replaced.
                     match read_remote(&connection, &server).await {
-                        Ok((_, current)) => base = current,
+                        Ok((_, current)) => match unseal(&current) {
+                            Ok(current_unsealed) => {
+                                base = current;
+                                unsealed = current_unsealed;
+                            }
+                            Err(e) => break Some(e),
+                        },
                         Err(e) => break Some(e),
                     }
                 }
@@ -510,7 +592,7 @@ mod test_edit {
         std::fs::write(&path, "(address: \"a.example.com\")")?;
 
         let mut script = Script::new(&["// moved\n(address: \"b.example.com\")\n"], &[]);
-        edit_file_as(&path, &mut script)?;
+        edit_file_as(&path, None, &mut script)?;
 
         assert_eq!(
             std::fs::read_to_string(&path)?,
@@ -527,7 +609,7 @@ mod test_edit {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("editnone.realm.ron");
 
-        edit_file_as(&path, &mut Script::new(&[""], &[]))?;
+        edit_file_as(&path, None, &mut Script::new(&[""], &[]))?;
         assert!(!path.exists());
         Ok(())
     }
@@ -540,6 +622,7 @@ mod test_edit {
 
         edit_file_as(
             &path,
+            None,
             &mut Script::new(&["(address: \"a.example.com\")"], &[]),
         )?;
         assert_eq!(
@@ -558,7 +641,7 @@ mod test_edit {
         std::fs::write(&path, "")?;
 
         let mut script = Script::new(&["(address: ", "(address: \"a.example.com\")"], &[true]);
-        edit_file_as(&path, &mut script)?;
+        edit_file_as(&path, None, &mut script)?;
 
         assert_eq!(
             std::fs::read_to_string(&path)?,
@@ -587,7 +670,7 @@ mod test_edit {
             "(ca: (cert: Path(\"missing.pem\"), key: Path(\"missing.key\")))",
         ] {
             assert!(
-                edit_file_as(&path, &mut Script::new(&[bad], &[false])).is_err(),
+                edit_file_as(&path, None, &mut Script::new(&[bad], &[false])).is_err(),
                 "{bad}"
             );
             assert_eq!(
@@ -615,7 +698,7 @@ mod test_edit {
         // Declined: the file keeps the other change, and the draft is kept.
         let mut script = Script::new(&[mine], &[false]);
         script.meanwhile = Some(Box::new(write_theirs.clone()));
-        let error = format!("{:#}", edit_file_as(&path, &mut script).unwrap_err());
+        let error = format!("{:#}", edit_file_as(&path, None, &mut script).unwrap_err());
         assert_eq!(std::fs::read_to_string(&path)?, theirs);
         assert!(error.contains("changed on disk"), "{error}");
 
@@ -631,7 +714,7 @@ mod test_edit {
         std::fs::write(&path, "")?;
         let mut script = Script::new(&[mine], &[true]);
         script.meanwhile = Some(Box::new(write_theirs));
-        edit_file_as(&path, &mut script)?;
+        edit_file_as(&path, None, &mut script)?;
         assert_eq!(std::fs::read_to_string(&path)?, mine);
         Ok(())
     }
@@ -642,7 +725,7 @@ mod test_edit {
     fn a_file_not_named_like_a_realm_config_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         // The script has no edits, so running the editor at all would panic.
-        let error = edit_file_as(&dir.path().join("prod.ron"), &mut Script::default())
+        let error = edit_file_as(&dir.path().join("prod.ron"), None, &mut Script::default())
             .unwrap_err()
             .to_string();
         assert!(error.contains("<realm>.realm.ron"), "{error}");
@@ -652,13 +735,102 @@ mod test_edit {
     /// stops what is wrong anywhere.
     #[test]
     fn the_remote_check_is_the_part_a_client_can_make() {
-        assert!(check_remote("").is_ok());
-        assert!(check_remote("(address: \"gs.example.com:9000\")").is_ok());
+        assert!(check_remote("", None).is_ok());
+        assert!(check_remote("(address: \"gs.example.com:9000\")", None).is_ok());
         // Where this file would be read from is the server's to know.
-        assert!(check_remote("(ca: (cert: Path(\"ca.pem\"), key: Path(\"ca.key\")))").is_ok());
+        assert!(
+            check_remote(
+                "(ca: (cert: Path(\"ca.pem\"), key: Path(\"ca.key\")))",
+                None
+            )
+            .is_ok()
+        );
 
-        assert!(check_remote("(address: ").is_err());
-        assert!(check_remote("(address: \"not a host\")").is_err());
-        assert!(check_remote("(user: (users: [(username: \"bob.smith\")]))").is_err());
+        assert!(check_remote("(address: ", None).is_err());
+        assert!(check_remote("(address: \"not a host\")", None).is_err());
+        assert!(check_remote("(user: (users: [(username: \"bob.smith\")]))", None).is_err());
+    }
+
+    /// The editor gets the secrets in plaintext, and the file gets them
+    /// encrypted. One that wasn't changed keeps its ciphertext, so the file
+    /// only differs where it was edited.
+    #[test]
+    fn secrets_are_plaintext_in_the_editor_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("editsecret.realm.ron");
+        let passphrase = Secret::new("correct horse".to_string());
+        let original = "(server: (location: (key: Plaintext(\"0ld\"))))";
+        std::fs::write(&path, secret::encrypt(original, passphrase.expose())?)?;
+        let before = std::fs::read_to_string(&path)?;
+
+        // Left alone, it isn't written, and nothing is asked.
+        let mut script = Script::new(&[original], &[]);
+        edit_file_as(&path, Some(&passphrase), &mut script)?;
+        assert_eq!(std::fs::read_to_string(&path)?, before);
+
+        let edit = "// moved\n(server: (location: (key: Plaintext(\"0ld\"))))";
+        edit_file_as(&path, Some(&passphrase), &mut Script::new(&[edit], &[]))?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            format!("// moved\n{before}")
+        );
+
+        let edit = "(server: (location: (key: Plaintext(\"n3w\"))))";
+        edit_file_as(&path, Some(&passphrase), &mut Script::new(&[edit], &[]))?;
+        let after = std::fs::read_to_string(&path)?;
+        assert!(!after.contains("n3w"), "{after}");
+        assert_eq!(
+            secret::decrypt(&after, passphrase.expose())?.document(),
+            edit
+        );
+        Ok(())
+    }
+
+    /// Without the passphrase, or with another one, an encrypted config is
+    /// refused before the editor is run.
+    #[test]
+    fn an_encrypted_config_needs_its_passphrase() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("editlocked.realm.ron");
+        let sealed = secret::encrypt(
+            "(server: (location: (key: Plaintext(\"0ld\"))))",
+            "correct horse",
+        )?;
+        std::fs::write(&path, &sealed)?;
+
+        // The scripts have no edits, so running the editor would panic.
+        let error = edit_file_as(&path, None, &mut Script::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("$S7S_REALM_PASSPHRASE"), "{error}");
+        let wrong = Secret::new("battery staple".to_string());
+        assert!(edit_file_as(&path, Some(&wrong), &mut Script::default()).is_err());
+        assert_eq!(std::fs::read_to_string(&path)?, sealed);
+        Ok(())
+    }
+
+    /// A config whose secrets are still in plaintext can be encrypted without
+    /// changing anything else in it, if the user says so.
+    #[test]
+    fn an_unchanged_plaintext_config_can_be_encrypted() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("editencrypt.realm.ron");
+        let passphrase = Secret::new("correct horse".to_string());
+        let original = "// mine\n(server: (location: (key: Plaintext(\"0ld\"))))";
+        std::fs::write(&path, original)?;
+
+        let mut script = Script::new(&[original], &[false]);
+        edit_file_as(&path, Some(&passphrase), &mut script)?;
+        assert_eq!(std::fs::read_to_string(&path)?, original);
+
+        let mut script = Script::new(&[original], &[true]);
+        edit_file_as(&path, Some(&passphrase), &mut script)?;
+        let after = std::fs::read_to_string(&path)?;
+        assert!(!secret::has_plaintext(&after), "{after}");
+        assert_eq!(
+            secret::decrypt(&after, passphrase.expose())?.document(),
+            original
+        );
+        Ok(())
     }
 }

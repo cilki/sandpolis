@@ -10,6 +10,7 @@
 use crate::config::{self, RealmConfig};
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use roniker::Secret;
 use sandpolis_instance::realm::RealmName;
 use sandpolis_server::realm_config::server::{RealmConfigStore, Replaced};
 use std::collections::HashMap;
@@ -17,9 +18,15 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
+struct RealmConfigFile {
+    path: PathBuf,
+    /// What this server decrypts the file with, now and at its next start.
+    passphrase: Option<Secret>,
+}
+
 /// The file behind each realm this server serves.
 pub struct RealmConfigFiles {
-    files: HashMap<RealmName, PathBuf>,
+    files: HashMap<RealmName, RealmConfigFile>,
 
     /// Why a realm this server serves has no file here, for the error.
     missing: &'static str,
@@ -32,15 +39,21 @@ impl RealmConfigFiles {
         Self {
             files: realms
                 .iter()
-                .filter_map(|realm| Some((realm.name.clone(), realm.path()?.to_path_buf())))
+                .filter_map(|realm| {
+                    let file = RealmConfigFile {
+                        path: realm.path()?.to_path_buf(),
+                        passphrase: realm.passphrase().cloned(),
+                    };
+                    Some((realm.name.clone(), file))
+                })
                 .collect(),
             missing,
         }
     }
 
-    fn file(&self, realm: &RealmName) -> Result<&PathBuf> {
+    fn file(&self, realm: &RealmName) -> Result<&RealmConfigFile> {
         match self.files.get(realm) {
-            Some(path) => Ok(path),
+            Some(file) => Ok(file),
             None => bail!(
                 "realm {realm} has no config file on this server: {}",
                 self.missing
@@ -51,7 +64,7 @@ impl RealmConfigFiles {
 
 impl RealmConfigStore for RealmConfigFiles {
     fn read(&self, realm: &RealmName) -> Result<String> {
-        let path = self.file(realm)?;
+        let path = &self.file(realm)?.path;
         let mut file =
             std::fs::File::open(path).with_context(|| format!("Reading {}", path.display()))?;
         // Shared, so the read can't land in the middle of a write-back.
@@ -63,11 +76,11 @@ impl RealmConfigStore for RealmConfigFiles {
     }
 
     fn replace(&self, realm: &RealmName, base: &str, contents: &str) -> Result<Replaced> {
-        let path = self.file(realm)?;
+        let RealmConfigFile { path, passphrase } = self.file(realm)?;
 
         // Before the file is touched: a config the server can't start on must
         // never get there, since whoever sent it has no way back in afterwards.
-        if let Err(e) = RealmConfig::check(path, contents) {
+        if let Err(e) = RealmConfig::check(path, contents, passphrase.as_ref()) {
             return Ok(Replaced::Invalid(format!("{e:#}")));
         }
 
@@ -219,6 +232,35 @@ mod test_config_store {
         let error = store.read(&name).unwrap_err().to_string();
         assert!(error.contains("started without --data"), "{error}");
         assert!(store.replace(&name, "", "").is_err());
+        Ok(())
+    }
+
+    /// Secrets are sent and stored encrypted, and a config this server couldn't
+    /// decrypt at its next start is refused.
+    #[test]
+    fn replace_takes_only_secrets_it_can_decrypt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("storesecret.realm.ron");
+        std::fs::write(&path, "")?;
+        let passphrase = Secret::new("correct horse".to_string());
+        let realm = RealmConfig::load_with(&path, Some(passphrase.clone()))?;
+        let store = RealmConfigFiles::new(&[realm], "not served from a file");
+        let name: RealmName = "storesecret".parse()?;
+
+        let document = "(server: (location: (key: Plaintext(\"ap1k3y\"))))";
+        let foreign = roniker::secret::encrypt(document, "battery staple")?;
+        assert!(matches!(
+            store.replace(&name, "", &foreign)?,
+            Replaced::Invalid(_)
+        ));
+        assert_eq!(std::fs::read_to_string(&path)?, "");
+
+        let sealed = roniker::secret::encrypt(document, passphrase.expose())?;
+        assert!(matches!(
+            store.replace(&name, "", &sealed)?,
+            Replaced::Written
+        ));
+        assert_eq!(store.read(&name)?, sealed);
         Ok(())
     }
 }

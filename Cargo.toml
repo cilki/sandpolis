@@ -96,7 +96,7 @@ tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tokio = { version = "1.54.1", features = ["full"] }
 tower = "0.5.3"
-roniker = { git = "https://github.com/fossable/roniker", tag = "v0.7.0" }
+roniker = { git = "https://github.com/fossable/roniker", tag = "v0.7.0", features = ["secrets"] }
 tower-http = { version = "0.7.1", features = ["trace"] }
 tracing = "0.1.44"
 url = { version = "2.5.9", features = ["serde"] }

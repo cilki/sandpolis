@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use pem::{Pem, encode};
-use serde::{Deserialize, Serialize};
+use roniker::Secret;
+use serde::{Deserialize, Serialize, Serializer};
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -40,7 +41,7 @@ pub const CERTIFICATE_TAG: &str = "CERTIFICATE";
 /// PEM tag for a PKCS#8 private key.
 pub const PRIVATE_KEY_TAG: &str = "PRIVATE KEY";
 
-/// A certificate or private key as it appears in a realm config.
+/// A certificate as it appears in a realm config.
 ///
 /// Both forms hold PEM: either written out in the file itself, or in a separate
 /// file next to it. Inline is what the server writes back when it generates a
@@ -64,24 +65,68 @@ impl CertSource {
     /// A relative [`Path`](Self::Path) resolves against `base_dir`, which is the
     /// directory holding the file this source was read from.
     pub fn load_der(&self, base_dir: Option<&Path>, tag: &str) -> Result<Vec<u8>> {
-        let pem = match self {
-            Self::Inline(contents) => contents.clone(),
-            Self::Path(path) => {
-                let path = match base_dir {
-                    Some(base) if path.is_relative() => base.join(path),
-                    _ => path.clone(),
-                };
-                std::fs::read_to_string(&path)
-                    .with_context(|| format!("Reading {}", path.display()))?
-            }
-        };
-
-        let parsed = pem::parse(pem.as_bytes()).context("Parsing PEM")?;
-        if parsed.tag() != tag {
-            bail!("Expected a {tag} PEM block but found {}", parsed.tag());
+        match self {
+            Self::Inline(contents) => decode_pem(contents, tag),
+            Self::Path(path) => decode_pem(&read_pem(path, base_dir)?, tag),
         }
-        Ok(parsed.into_contents())
     }
+}
+
+/// A private key as it appears in a realm config: a [`CertSource`] whose
+/// inline form is a secret, so the file can hold it encrypted.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// The PEM, written `Inline(Plaintext(".."))` or `Inline(Encrypted(".."))`.
+    Inline(#[serde(serialize_with = "serialize_secret")] Secret),
+    Path(PathBuf),
+}
+
+impl KeySource {
+    /// Decode this source into DER bytes, as [`CertSource::load_der`] does.
+    pub fn load_der(&self, base_dir: Option<&Path>) -> Result<Vec<u8>> {
+        match self {
+            Self::Inline(contents) => decode_pem(contents.expose(), PRIVATE_KEY_TAG),
+            Self::Path(path) => decode_pem(&read_pem(path, base_dir)?, PRIVATE_KEY_TAG),
+        }
+    }
+}
+
+fn read_pem(path: &Path, base_dir: Option<&Path>) -> Result<String> {
+    let path = match base_dir {
+        Some(base) if path.is_relative() => base.join(path),
+        _ => path.to_path_buf(),
+    };
+    std::fs::read_to_string(&path).with_context(|| format!("Reading {}", path.display()))
+}
+
+/// The DER inside a PEM block, which has to carry `tag`.
+fn decode_pem(contents: &str, tag: &str) -> Result<Vec<u8>> {
+    let parsed = pem::parse(contents.as_bytes()).context("Parsing PEM")?;
+    if parsed.tag() != tag {
+        bail!("Expected a {tag} PEM block but found {}", parsed.tag());
+    }
+    Ok(parsed.into_contents())
+}
+
+/// Serialize a secret as the `Plaintext("..")` it is read from.
+///
+/// A [`Secret`] serializes as a placeholder on its own, which would destroy
+/// the value when the server writes a realm config back. Every secret in a
+/// realm config is serialized with this instead, and the document is encrypted
+/// as a whole before it reaches the disk.
+pub fn serialize_secret<S: Serializer>(secret: &Secret, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_newtype_variant("Secret", 0, "Plaintext", secret.expose())
+}
+
+/// [`serialize_secret`], for a secret that may be absent.
+pub fn serialize_secret_option<S: Serializer>(
+    secret: &Option<Secret>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Plain<'a>(#[serde(serialize_with = "serialize_secret")] &'a Secret);
+
+    secret.as_ref().map(Plain).serialize(serializer)
 }
 
 /// Names a capability a user can be granted, written as `"layer:action"`.
@@ -226,7 +271,7 @@ mod test_permission {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct CaConfig {
     pub cert: CertSource,
-    pub key: Option<CertSource>,
+    pub key: Option<KeySource>,
 }
 
 impl CaConfig {
@@ -234,7 +279,7 @@ impl CaConfig {
     pub fn load_der(&self, base_dir: Option<&Path>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         let cert = self.load_cert_der(base_dir)?;
         let key = match &self.key {
-            Some(key) => Some(key.load_der(base_dir, PRIVATE_KEY_TAG)?),
+            Some(key) => Some(key.load_der(base_dir)?),
             None => None,
         };
         Ok((cert, key))

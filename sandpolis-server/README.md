@@ -71,6 +71,30 @@ private key included. An open realm has no such user, so its config can only be
 edited as a file; the same goes for a client attached to a local stratum server,
 which holds no realm configs.
 
+#### Secrets
+
+The realm CA's private key and a geolocation API key are secrets, which the
+config holds either in plaintext or encrypted with a passphrase:
+
+```ron
+(server: (location: (enabled: true, key: Plaintext("hunter2"))))
+```
+
+Set `$S7S_REALM_PASSPHRASE` to keep them encrypted. `sandpolis edit` shows every
+secret in plaintext and saves it as `Encrypted("..")`, and the server encrypts
+the secrets of any config it writes back:
+
+```sh
+export S7S_REALM_PASSPHRASE=...
+sandpolis edit ./data/default.realm.ron
+sandpolis server --data ./data
+```
+
+The server needs the same passphrase on every start: without it, a config that
+holds encrypted secrets doesn't load. When editing the server's copy from
+elsewhere, set the variable on the client too. The passphrase itself is never
+sent.
+
 Either way the running server keeps the realm it started with, and applies the
 change at its next start. Until then it stops writing its own state back into
 the file, so the edit isn't overwritten — the same as for a config edited on

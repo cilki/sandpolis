@@ -1,3 +1,4 @@
+use roniker::Secret;
 use serde::{Deserialize, Serialize};
 
 /// The `server.location` section of a realm config, which decides whether this
@@ -24,7 +25,8 @@ pub struct LocationConfig {
     /// API key, for services that take one. Without it ip-api.com is queried
     /// over plain HTTP (its free tier doesn't serve TLS) and rate limited to 45
     /// lookups a minute; keycdn takes no key at all.
-    pub key: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub key: Option<Secret>,
 }
 
 /// A geolocation service that can answer "where is this address?".
