@@ -10,6 +10,10 @@
 //! Responder handlers run inline on the socket's receive path, so the `Open`
 //! message spawns the worker and returns immediately; blocking here would stall
 //! the whole connection's dispatch loop.
+//!
+//! That is also why every queue in here is unbounded, and why a TCP connection
+//! has a [`WINDOW`] instead: all of a tunnel's connections share its streams, so
+//! a full queue would make one slow connection hold up the rest.
 
 use crate::streams::{TunnelStreamRequest, TunnelStreamResponse};
 use crate::{TunnelProtocol, TunnelRole};
@@ -19,12 +23,25 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
 /// Read buffer size for copying socket bytes into the tunnel.
 const IO_BUFFER: usize = 16 * 1024;
+/// How many bytes one direction of a TCP connection may have in flight: read
+/// from the socket on one endpoint, not yet written to the socket on the other.
+///
+/// An endpoint stops reading a socket whose window is used up, which pushes back
+/// on whoever is sending. Without that, an endpoint reads as fast as its socket
+/// delivers and holds whatever the tunnel or the far socket can't keep up with
+/// in memory. It also caps a connection's throughput at one window per round
+/// trip; this is what OpenSSH gives a channel.
+pub(crate) const WINDOW: usize = 2 * 1024 * 1024;
+/// How many written bytes to collect before reporting them, so that a bulk
+/// transfer doesn't send a message back for every one it receives.
+const WRITTEN_BATCH: usize = WINDOW / 4;
 /// Largest UDP datagram the listener will relay.
 const UDP_BUFFER: usize = 64 * 1024;
 
@@ -42,8 +59,44 @@ struct TcpConn {
     to_socket: Option<UnboundedSender<Vec<u8>>>,
     /// Whether the socket's read half has ended and the server been told.
     read_done: bool,
+    /// What is left of the [`WINDOW`] for bytes read from the socket.
+    window: Arc<Semaphore>,
     /// Aborts both of the connection's tasks.
     cancel: CancellationToken,
+}
+
+/// Queue the peer's bytes for the socket of `conn`.
+fn write_tcp(
+    conns: &HashMap<u64, TcpConn>,
+    conn: u64,
+    bytes: Vec<u8>,
+    responses: &UnboundedSender<TunnelStreamResponse>,
+) {
+    let len = bytes.len();
+    let queued = conns
+        .get(&conn)
+        .and_then(|handle| handle.to_socket.as_ref())
+        .is_some_and(|to_socket| to_socket.send(bytes).is_ok());
+    if !queued {
+        // Nobody is going to write these, but the peer is still owed its window
+        // back: it would stop reading its socket and never see it close.
+        written(responses, conn, len);
+    }
+}
+
+/// Tell the peer that `bytes` of what it sent on `conn` are out of the way.
+fn written(responses: &UnboundedSender<TunnelStreamResponse>, conn: u64, bytes: usize) {
+    let _ = responses.send(TunnelStreamResponse::Written {
+        conn,
+        bytes: bytes as u32,
+    });
+}
+
+/// The peer is done with `bytes` of what was read from the socket of `conn`.
+fn reopen_window(conns: &HashMap<u64, TcpConn>, conn: u64, bytes: u32) {
+    if let Some(handle) = conns.get(&conn) {
+        handle.window.add_permits(bytes as usize);
+    }
 }
 
 /// The peer will send nothing more on `conn`: finish writing toward the socket.
@@ -188,10 +241,9 @@ async fn tcp_listener(
             _ = cancel.cancelled() => break,
             request = requests.recv() => match request {
                 Some(TunnelStreamRequest::Data { conn, bytes }) => {
-                    if let Some(to_socket) = conns.get(&conn).and_then(|h| h.to_socket.as_ref()) {
-                        let _ = to_socket.send(bytes);
-                    }
+                    write_tcp(&conns, conn, bytes, &responses);
                 }
+                Some(TunnelStreamRequest::Written { conn, bytes }) => reopen_window(&conns, conn, bytes),
                 Some(TunnelStreamRequest::Close { conn }) => close_tcp_write(&mut conns, conn),
                 Some(_) => {} // Open/Connect are not meaningful for a listener.
                 None => break,
@@ -237,10 +289,9 @@ async fn tcp_terminator(
                     });
                 }
                 Some(TunnelStreamRequest::Data { conn, bytes }) => {
-                    if let Some(to_socket) = conns.get(&conn).and_then(|h| h.to_socket.as_ref()) {
-                        let _ = to_socket.send(bytes);
-                    }
+                    write_tcp(&conns, conn, bytes, &responses);
                 }
+                Some(TunnelStreamRequest::Written { conn, bytes }) => reopen_window(&conns, conn, bytes),
                 Some(TunnelStreamRequest::Close { conn }) => close_tcp_write(&mut conns, conn),
                 Some(TunnelStreamRequest::Open { .. }) => {}
                 None => break,
@@ -273,12 +324,27 @@ fn spawn_tcp_conn(
 ) -> TcpConn {
     let (read_half, write_half) = stream.into_split();
     let cancel = CancellationToken::new();
+    let window = Arc::new(Semaphore::new(WINDOW));
     let (to_socket, rx) = unbounded_channel::<Vec<u8>>();
-    tokio::spawn(tcp_write_task(write_half, rx, cancel.clone()));
-    tokio::spawn(tcp_read_task(read_half, conn, responses, internal, cancel.clone()));
+    tokio::spawn(tcp_write_task(
+        write_half,
+        rx,
+        conn,
+        responses.clone(),
+        cancel.clone(),
+    ));
+    tokio::spawn(tcp_read_task(
+        read_half,
+        conn,
+        window.clone(),
+        responses,
+        internal,
+        cancel.clone(),
+    ));
     TcpConn {
         to_socket: Some(to_socket),
         read_done: false,
+        window,
         cancel,
     }
 }
@@ -289,44 +355,66 @@ fn spawn_tcp_conn(
 /// A `Close` is handled only after every `Data` the peer sent before it, so
 /// dropping the sender still delivers the tail of the stream first: a target
 /// that answers and hangs up doesn't get its response truncated.
+///
+/// Once the socket is gone the rest is dropped, but still reported as written,
+/// so that a peer that has more to send gets to the end of it.
 async fn tcp_write_task(
-    mut write_half: OwnedWriteHalf,
+    write_half: OwnedWriteHalf,
     mut rx: UnboundedReceiver<Vec<u8>>,
+    conn: u64,
+    responses: UnboundedSender<TunnelStreamResponse>,
     cancel: CancellationToken,
 ) {
-    loop {
-        tokio::select! {
-            _ = cancel.cancelled() => return,
-            bytes = rx.recv() => match bytes {
-                Some(bytes) => {
-                    if write_half.write_all(&bytes).await.is_err() {
-                        // The socket is gone; take the read side down too so
-                        // the server hears about it.
-                        cancel.cancel();
-                        return;
-                    }
-                }
-                None => break,
+    let mut socket = Some(write_half);
+    let mut unreported = 0;
+    while let Some(bytes) = rx.recv().await {
+        if let Some(write_half) = socket.as_mut() {
+            let open = tokio::select! {
+                _ = cancel.cancelled() => false,
+                result = write_half.write_all(&bytes) => result.is_ok(),
+            };
+            if !open {
+                // Take the read side down too so the server hears about it.
+                cancel.cancel();
+                socket = None;
             }
         }
+        unreported += bytes.len();
+        if unreported >= WRITTEN_BATCH {
+            written(&responses, conn, unreported);
+            unreported = 0;
+        }
     }
-    let _ = write_half.shutdown().await;
+    if let Some(mut write_half) = socket {
+        let _ = write_half.shutdown().await;
+    }
 }
 
 async fn tcp_read_task(
     mut read_half: OwnedReadHalf,
     conn: u64,
+    window: Arc<Semaphore>,
     responses: UnboundedSender<TunnelStreamResponse>,
     internal: UnboundedSender<Internal>,
     cancel: CancellationToken,
 ) {
     let mut buf = vec![0u8; IO_BUFFER];
     loop {
+        // Never closed, so an error can't happen.
+        let mut room = tokio::select! {
+            _ = cancel.cancelled() => break,
+            Ok(room) = window.acquire_many(IO_BUFFER as u32) => room,
+        };
         tokio::select! {
             _ = cancel.cancelled() => break,
             read = read_half.read(&mut buf) => match read {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    // Used up until the peer reports it written; what the read
+                    // didn't fill goes back when `room` drops.
+                    if let Some(used) = room.split(n) {
+                        used.forget();
+                    }
                     if responses.send(TunnelStreamResponse::Data { conn, bytes: buf[..n].to_vec() }).is_err() {
                         return;
                     }
@@ -448,7 +536,7 @@ async fn udp_terminator(
                         handle.cancel.cancel();
                     }
                 }
-                Some(TunnelStreamRequest::Open { .. }) => {}
+                Some(TunnelStreamRequest::Open { .. } | TunnelStreamRequest::Written { .. }) => {}
                 None => break,
             },
             event = internal_rx.recv() => match event {
@@ -609,6 +697,162 @@ mod tests {
             .await
             .expect("endpoint response timed out")
             .expect("endpoint stream closed")
+    }
+
+    /// Write to a TCP socket until it pushes back, which is once the kernel's
+    /// buffers on both ends are full on top of the window. Gives up well past
+    /// that, so an endpoint that never pushes back fails its test rather than
+    /// eating all the memory there is.
+    async fn fill(socket: &mut TcpStream) -> usize {
+        let chunk = vec![7u8; 64 * 1024];
+        let mut sent = 0;
+        while sent < 32 * WINDOW {
+            match tokio::time::timeout(Duration::from_secs(1), socket.write(&chunk)).await {
+                Ok(n) => sent += n.unwrap(),
+                Err(_) => break,
+            }
+        }
+        sent
+    }
+
+    /// An endpoint reads no more than a window ahead of what the peer reports
+    /// written, however much its socket has to offer, and picks up again from
+    /// there. Without that it buffers a whole transfer in memory.
+    #[tokio::test]
+    async fn a_connection_stops_at_its_window() {
+        let addr = {
+            let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            probe.local_addr().unwrap()
+        };
+        let (to_tx, to_rx) = unbounded_channel();
+        let (resp_tx, mut resp_rx) = unbounded_channel();
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_endpoint(
+            TunnelRole::Listener { listen: addr },
+            TunnelProtocol::Tcp,
+            to_rx,
+            resp_tx,
+            cancel.clone(),
+        ));
+        assert!(matches!(recv(&mut resp_rx).await, TunnelStreamResponse::Ready));
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let conn = match recv(&mut resp_rx).await {
+            TunnelStreamResponse::Accepted { conn, .. } => conn,
+            other => panic!("unexpected {other:?}"),
+        };
+        let sent = fill(&mut client).await;
+        assert!(sent > WINDOW);
+
+        // What has been read so far, without waiting for more.
+        let drain = |resp_rx: &mut UnboundedReceiver<TunnelStreamResponse>| {
+            let mut total = 0;
+            while let Ok(response) = resp_rx.try_recv() {
+                match response {
+                    TunnelStreamResponse::Data { bytes, .. } => total += bytes.len(),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            total
+        };
+        let first = drain(&mut resp_rx);
+        assert!(first <= WINDOW, "read {first} bytes ahead");
+        assert!(first > WINDOW - IO_BUFFER, "stopped early, at {first} bytes");
+
+        // A second connection isn't held up by the first.
+        let mut other = TcpStream::connect(addr).await.unwrap();
+        other.write_all(b"ping").await.unwrap();
+        assert!(matches!(
+            recv(&mut resp_rx).await,
+            TunnelStreamResponse::Accepted { .. }
+        ));
+        assert!(matches!(
+            recv(&mut resp_rx).await,
+            TunnelStreamResponse::Data { bytes, .. } if bytes == b"ping"
+        ));
+
+        // Reporting it written lets the rest through.
+        to_tx
+            .send(TunnelStreamRequest::Written {
+                conn,
+                bytes: first as u32,
+            })
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut rest = 0;
+        while first + rest < sent {
+            match recv(&mut resp_rx).await {
+                TunnelStreamResponse::Data { bytes, .. } => {
+                    rest += bytes.len();
+                    to_tx
+                        .send(TunnelStreamRequest::Written {
+                            conn,
+                            bytes: bytes.len() as u32,
+                        })
+                        .unwrap();
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(first + rest, sent);
+        cancel.cancel();
+    }
+
+    /// The peer gets its window back for everything it sends, including what
+    /// arrives after the socket is gone; otherwise it would wait forever with
+    /// its own socket open.
+    #[tokio::test]
+    async fn bytes_for_a_dead_socket_are_reported_written() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap();
+        // A target that hangs up without reading.
+        tokio::spawn(async move { drop(listener.accept().await) });
+
+        let (to_tx, to_rx) = unbounded_channel();
+        let (resp_tx, mut resp_rx) = unbounded_channel();
+        let cancel = CancellationToken::new();
+        tokio::spawn(run_endpoint(
+            TunnelRole::Terminator {
+                target: target.to_string(),
+            },
+            TunnelProtocol::Tcp,
+            to_rx,
+            resp_tx,
+            cancel.clone(),
+        ));
+        assert!(matches!(recv(&mut resp_rx).await, TunnelStreamResponse::Ready));
+        to_tx.send(TunnelStreamRequest::Connect { conn: 1 }).unwrap();
+        assert!(matches!(
+            recv(&mut resp_rx).await,
+            TunnelStreamResponse::Connected { conn: 1 }
+        ));
+
+        const TOTAL: usize = 2 * WINDOW;
+        let send = || {
+            for _ in 0..TOTAL / IO_BUFFER {
+                to_tx
+                    .send(TunnelStreamRequest::Data {
+                        conn: 1,
+                        bytes: vec![0; IO_BUFFER],
+                    })
+                    .unwrap();
+            }
+        };
+        // Once with the connection still known, and once after it's forgotten.
+        for _ in 0..2 {
+            send();
+            let mut reported = 0;
+            while reported < TOTAL {
+                match recv(&mut resp_rx).await {
+                    TunnelStreamResponse::Written { conn: 1, bytes } => reported += bytes as usize,
+                    TunnelStreamResponse::Closed { conn: 1 } => {}
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(reported, TOTAL);
+            let _ = to_tx.send(TunnelStreamRequest::Close { conn: 1 });
+        }
+        cancel.cancel();
     }
 
     /// A background TCP echo server; returns its address.

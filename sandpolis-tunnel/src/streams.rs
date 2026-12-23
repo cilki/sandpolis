@@ -24,6 +24,10 @@ pub enum TunnelStreamRequest {
     Data { conn: u64, bytes: Vec<u8> },
     /// Tear down a logical connection.
     Close { conn: u64 },
+    /// The other endpoint is done with this many of the bytes this one sent on
+    /// a TCP connection, so it may send as many more (see
+    /// [`crate::forward::WINDOW`]).
+    Written { conn: u64, bytes: u32 },
 }
 
 /// Endpoint -> server messages.
@@ -43,4 +47,7 @@ pub enum TunnelStreamResponse {
     Data { conn: u64, bytes: Vec<u8> },
     /// A logical connection closed on this endpoint's side.
     Closed { conn: u64 },
+    /// This many of the bytes received for a TCP connection have been written
+    /// to its socket (or dropped, if the socket is gone).
+    Written { conn: u64, bytes: u32 },
 }

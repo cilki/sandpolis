@@ -361,7 +361,8 @@ async fn open_endpoint(
 struct ConnState {
     /// Whether the terminator has connected to the target yet.
     connected: bool,
-    /// Listener bytes buffered until the terminator connects.
+    /// Listener bytes buffered until the terminator connects, which the
+    /// connection's window keeps from growing without bound.
     buffer: Vec<Vec<u8>>,
     /// The listener's client has finished sending. Until the terminator
     /// connects, its `Close` waits behind the buffered bytes.
@@ -424,8 +425,19 @@ async fn run_bridge(
                             let _ = terminator.to.send(TunnelStreamRequest::Data { conn, bytes });
                         }
                         Some(state) => state.buffer.push(bytes),
-                        None => {}
+                        // The target couldn't be dialed. Nobody will write
+                        // these, but the listener is owed its window back or it
+                        // would never read its client's socket to the end.
+                        None => {
+                            let _ = listener.to.send(TunnelStreamRequest::Written {
+                                conn,
+                                bytes: bytes.len() as u32,
+                            });
+                        }
                     }
+                }
+                Some(TunnelStreamResponse::Written { conn, bytes }) => {
+                    let _ = terminator.to.send(TunnelStreamRequest::Written { conn, bytes });
                 }
                 Some(TunnelStreamResponse::Closed { conn }) => {
                     if let Some(state) = conns.get_mut(&conn) {
@@ -483,6 +495,9 @@ async fn run_bridge(
                     rx_bytes += bytes.len() as u64;
                     dirty = true;
                     let _ = listener.to.send(TunnelStreamRequest::Data { conn, bytes });
+                }
+                Some(TunnelStreamResponse::Written { conn, bytes }) => {
+                    let _ = listener.to.send(TunnelStreamRequest::Written { conn, bytes });
                 }
                 Some(TunnelStreamResponse::Closed { conn }) => {
                     if let Some(state) = conns.get_mut(&conn) {
@@ -724,6 +739,16 @@ mod tests {
                 next(&mut listener_requests).await,
                 TunnelStreamRequest::Close { conn: c } if c == conn
             ));
+            // What the client had already sent is dropped, but not held against
+            // its window.
+            listener_responses.send(TunnelStreamResponse::Data {
+                conn,
+                bytes: b"request".to_vec(),
+            })?;
+            assert!(matches!(
+                next(&mut listener_requests).await,
+                TunnelStreamRequest::Written { conn: c, bytes: 7 } if c == conn
+            ));
         }
         {
             let data = row.read();
@@ -757,7 +782,8 @@ mod tests {
     /// A client that sends its request and half-closes before the target is
     /// even dialed: the terminator gets the request and then the `Close`, in
     /// that order, and the answer still flows back to the listener after the
-    /// listener's side has closed.
+    /// listener's side has closed. What either endpoint reports written reaches
+    /// the other, which stops sending without it.
     #[tokio::test]
     async fn half_closed_connection_carries_the_answer() -> Result<()> {
         let row = row()?;
@@ -804,6 +830,11 @@ mod tests {
             next(&mut terminator_requests).await,
             TunnelStreamRequest::Close { conn: 1 }
         ));
+        terminator_responses.send(TunnelStreamResponse::Written { conn: 1, bytes: 7 })?;
+        assert!(matches!(
+            next(&mut listener_requests).await,
+            TunnelStreamRequest::Written { conn: 1, bytes: 7 }
+        ));
 
         terminator_responses.send(TunnelStreamResponse::Data {
             conn: 1,
@@ -814,6 +845,11 @@ mod tests {
             TunnelStreamRequest::Data { conn: 1, bytes } => assert_eq!(bytes, b"answer"),
             other => panic!("unexpected {other:?}"),
         }
+        listener_responses.send(TunnelStreamResponse::Written { conn: 1, bytes: 6 })?;
+        assert!(matches!(
+            next(&mut terminator_requests).await,
+            TunnelStreamRequest::Written { conn: 1, bytes: 6 }
+        ));
         assert!(matches!(
             next(&mut listener_requests).await,
             TunnelStreamRequest::Close { conn: 1 }
