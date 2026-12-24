@@ -26,16 +26,16 @@ use sandpolis_client::gui::node_panel::PanelTargetExt;
 use sandpolis_client::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use sandpolis_instance::network::stream::StreamMessage;
 use sandpolis_instance::{InstanceId, InstanceType, LayerName};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 
 use crate::screenshot::{
     DesktopScreenshotRequest, DesktopScreenshotRequester, DesktopScreenshotResult,
 };
 use crate::session::{
-    DesktopFrame, DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamEvent,
+    DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamEvent,
     DesktopStreamInputEvent, DesktopStreamPointerButton, DesktopStreamRequest,
-    DesktopStreamRequester,
+    DesktopStreamRequester, DesktopStreamUpdate,
 };
 
 /// Active client-side desktop sessions, keyed by the node they belong to.
@@ -47,10 +47,11 @@ use crate::session::{
 struct DesktopStreams {
     streams: HashMap<PanelTarget, StreamSession>,
     screenshots: HashMap<PanelTarget, ScreenshotSession>,
-    /// Targets the auto-start should leave alone: either the user stopped the
-    /// stream by hand, or there's nothing here to stream. Without this the
-    /// auto-start would reopen (or retry forever) on the very next frame.
-    suppressed: HashSet<PanelTarget>,
+    /// Targets the auto-start should leave alone, and what their status label
+    /// says about it: the user stopped the stream by hand, it ended on its own,
+    /// or there's nothing here to stream. Without this the auto-start would
+    /// reopen (or retry forever) on the very next frame.
+    suppressed: HashMap<PanelTarget, String>,
 }
 
 /// A live stream the GUI is rendering.
@@ -146,7 +147,7 @@ impl NodePanel for DesktopPanel {
                             stop_stream(target, &mut streams, &mut nodes);
                             // Remember the stop, so the auto-start doesn't
                             // immediately undo it.
-                            streams.suppressed.insert(target);
+                            streams.suppressed.insert(target, "Stream stopped".into());
                         },
                     );
 
@@ -212,8 +213,8 @@ impl NodePanel for DesktopPanel {
             let Some(mut streams) = world.get_resource_mut::<DesktopStreams>() else {
                 return;
             };
-            // A manual stop only holds for as long as the panel is open; the next
-            // time it expands, the user asked to watch again.
+            // A stream that is over only stays that way for as long as the panel
+            // is open; the next time it expands, the user asked to watch again.
             streams.suppressed.remove(&target);
             streams.screenshots.remove(&target);
             if let Some(session) = streams.streams.remove(&target) {
@@ -251,7 +252,7 @@ fn start_desktop_streams(
 ) {
     for (view, stream_view) in &views {
         let target = stream_view.target;
-        if streams.streams.contains_key(&target) || streams.suppressed.contains(&target) {
+        if streams.streams.contains_key(&target) || streams.suppressed.contains_key(&target) {
             continue;
         }
         let (outbound, outbound_rx) = channel(64);
@@ -263,7 +264,9 @@ fn start_desktop_streams(
             // worked once the session came up.
             StreamStart::NotReady => continue,
             StreamStart::Unsupported => {
-                streams.suppressed.insert(target);
+                streams
+                    .suppressed
+                    .insert(target, "Nothing to stream here".into());
                 continue;
             }
         };
@@ -556,30 +559,28 @@ fn drive_desktop_streams(
     mut images: ResMut<Assets<Image>>,
     mut nodes: Query<&mut ImageNode>,
 ) {
-    for session in streams.streams.values_mut() {
-        // Coalesce to the most recent frame so we only upload one texture/tick.
-        let mut latest: Option<DesktopFrame> = None;
-        while let Ok(event) = session.events.try_recv() {
-            match event {
-                DesktopStreamEvent::Started { width, height } => {
-                    session.size = Some((width, height));
-                }
-                DesktopStreamEvent::Frame(frame) => latest = Some(frame),
-                DesktopStreamEvent::Stopped => {}
-            }
+    let mut ended = Vec::new();
+    for (target, session) in streams.streams.iter_mut() {
+        let update = DesktopStreamUpdate::drain(&mut session.events);
+        if let Some(reason) = update.ended {
+            warn!(%reason, "Desktop stream ended for {:?}", target);
+            ended.push((*target, reason));
+            continue;
         }
-
-        if let Some(frame) = latest {
-            if frame.width == 0 || frame.height == 0 {
-                continue;
-            }
-            session.size = Some((frame.width, frame.height));
+        if update.size.is_some() {
+            session.size = update.size;
+        }
+        if let Some(frame) = update.frame {
             let handle = images.add(image_from_rgba(frame.width, frame.height, frame.rgba));
             if let Ok(mut node) = nodes.get_mut(session.view) {
                 node.image = handle;
                 node.color = Color::WHITE;
             }
         }
+    }
+    for (target, reason) in ended {
+        stop_stream(target, &mut streams, &mut nodes);
+        streams.suppressed.insert(target, reason);
     }
 }
 
@@ -630,14 +631,15 @@ fn update_desktop_status(
     let connected = sandpolis_client::sync::connection().is_some();
 
     for (status, mut label) in &mut labels {
-        let value = match streams.streams.get(&status.target) {
-            Some(session) => match session.size {
+        let session = streams.streams.get(&status.target);
+        let value = match (session, streams.suppressed.get(&status.target)) {
+            (Some(session), _) => match session.size {
                 Some((w, h)) => format!("Streaming {}×{}", w, h),
                 None => "Connecting…".to_string(),
             },
-            None if streams.suppressed.contains(&status.target) => "Stream stopped".to_string(),
-            None if !connected => "Waiting for server…".to_string(),
-            None => "Stream inactive".to_string(),
+            (None, Some(reason)) => reason.clone(),
+            (None, None) if !connected => "Waiting for server…".to_string(),
+            (None, None) => "Stream inactive".to_string(),
         };
         if label.0 != value {
             label.0 = value;

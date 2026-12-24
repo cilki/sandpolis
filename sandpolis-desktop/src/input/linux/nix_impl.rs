@@ -109,9 +109,35 @@ impl Enigo {
     }
 }
 
+/// Keep the process alive when the X server goes away, as it does when the user
+/// logs out.
+///
+/// Xlib answers any use of a dead connection, closing it included, by exiting
+/// the process, and its handler for that is not allowed to return. The only
+/// connections it has here (`tfc`'s and libxdo's) belong to the thread that
+/// owns an [`Enigo`], so that thread is parked for good instead: a leaked thread
+/// per lost X server rather than a lost agent. Capture goes through XCB, which
+/// reports errors like anything else.
+fn outlive_x_server() {
+    unsafe extern "C" fn park(_: *mut x11::xlib::Display) -> std::ffi::c_int {
+        tracing::warn!("Lost the X server; this session's input is disabled");
+        loop {
+            std::thread::park();
+        }
+    }
+
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| unsafe {
+        x11::xlib::XSetIOErrorHandler(Some(park));
+    });
+}
+
 impl Default for Enigo {
     fn default() -> Self {
         let is_x11 = crate::platform::linux::is_x11_or_headless();
+        if is_x11 {
+            outlive_x_server();
+        }
         Self {
             is_x11,
             tfc: if is_x11 {

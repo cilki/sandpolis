@@ -35,9 +35,9 @@ mod server {
     use super::*;
     use crate::session::{
         DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamOutputEvent,
-        DesktopStreamPointerButton,
+        DesktopStreamPointerButton, last_response,
     };
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, anyhow, bail};
     use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize};
     use ironrdp_graphics::image_processing::PixelFormat;
     use ironrdp_input::{Database, MouseButton, MousePosition, Operation};
@@ -90,13 +90,13 @@ mod server {
                         .ok()
                         .and_then(|devices| devices.iter().find(|d| d.id.body() == device_id).cloned())
                     else {
-                        warn!("RDP stream requested for unregistered device {device_id}");
-                        let _ = sender.send(DesktopStreamResponse::Stopped).await;
+                        let result = Err(anyhow!("no device {device_id} is registered"));
+                        let _ = sender.send(last_response(result)).await;
                         return Ok(());
                     };
                     let Some(config) = device.device.rdp.clone() else {
-                        warn!("Device {device_id} has no RDP configuration");
-                        let _ = sender.send(DesktopStreamResponse::Stopped).await;
+                        let result = Err(anyhow!("device {device_id} has no RDP configuration"));
+                        let _ = sender.send(last_response(result)).await;
                         return Ok(());
                     };
 
@@ -106,11 +106,9 @@ mod server {
                     let ip = device.device.ip;
                     let cancel = self.cancel.clone();
                     tokio::spawn(async move {
-                        if let Err(e) = run_session(config, ip, input_rx, sender.clone(), cancel).await
-                        {
-                            warn!(error = %e, "RDP probe stream failed");
-                        }
-                        let _ = sender.send(DesktopStreamResponse::Stopped).await;
+                        let result =
+                            run_session(config, ip, input_rx, sender.clone(), cancel).await;
+                        let _ = sender.send(last_response(result)).await;
                     });
                 }
                 RdpStreamRequest::Input(event) => {
@@ -238,7 +236,9 @@ mod server {
         };
         let port = config.port.unwrap_or(3389);
 
-        let stream = TcpStream::connect((host.as_str(), port)).await?;
+        let stream = TcpStream::connect((host.as_str(), port))
+            .await
+            .with_context(|| format!("Failed to connect to {host}:{port}"))?;
         let client_addr = stream.local_addr()?;
         let mut framed = ironrdp_tokio::TokioFramed::new(stream);
         let mut connector = ClientConnector::new(connector_config(&config), client_addr);
@@ -438,7 +438,7 @@ pub use server::RdpStreamResponder;
 #[cfg(all(feature = "client", feature = "probe"))]
 mod client {
     use super::*;
-    use crate::session::{DesktopStreamEvent, decode_frame};
+    use crate::session::DesktopStreamEvent;
     use anyhow::Result;
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_macros::Stream;
@@ -466,18 +466,8 @@ mod client {
         type Out = RdpStreamRequest;
 
         async fn on_message(&self, response: Self::In, _tx: Sender<Self::Out>) -> Result<()> {
-            let event = match response {
-                DesktopStreamResponse::Started { width, height } => DesktopStreamEvent::Started {
-                    width: width.max(0) as u32,
-                    height: height.max(0) as u32,
-                },
-                DesktopStreamResponse::Frame(frame) => {
-                    DesktopStreamEvent::Frame(decode_frame(&frame)?)
-                }
-                DesktopStreamResponse::Stopped => DesktopStreamEvent::Stopped,
-            };
             // GUI receiver may be gone (controller closed); dropping is fine.
-            let _ = self.events.send(event);
+            let _ = self.events.send(DesktopStreamEvent::decode(response)?);
             Ok(())
         }
     }
@@ -485,3 +475,53 @@ mod client {
 
 #[cfg(all(feature = "client", feature = "probe"))]
 pub use client::RdpStreamRequester;
+
+#[cfg(all(test, feature = "server", feature = "probe"))]
+mod test_rdp_stream {
+    use super::*;
+    use sandpolis_instance::network::StreamResponder;
+    use sandpolis_instance::{InstanceId, InstanceType};
+    use sandpolis_probe::config::{DeviceConfig, RdpProbeConfig};
+    use sandpolis_probe::{ProbeId, REGISTERED_DEVICES, RegisteredDevice};
+    use std::net::TcpListener;
+
+    /// A device that can't be reached ends the stream with the reason, which is
+    /// all the viewer has to show for it.
+    #[tokio::test]
+    async fn an_unreachable_device_is_reported() {
+        // A port nobody listens on any more.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let id = ProbeId::random();
+        REGISTERED_DEVICES.write().unwrap().push(RegisteredDevice {
+            id,
+            gateway: InstanceId::random(InstanceType::Server),
+            device: DeviceConfig {
+                rdp: Some(RdpProbeConfig {
+                    port: Some(port),
+                    ..Default::default()
+                }),
+                ip: "127.0.0.1".parse().unwrap(),
+                ..Default::default()
+            },
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        RdpStreamResponder::default()
+            .on_message(
+                RdpStreamRequest::Start {
+                    device_id: id.body(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        let Some(DesktopStreamResponse::Failed(reason)) = rx.recv().await else {
+            panic!("the first response should be the failure");
+        };
+        assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
+    }
+}

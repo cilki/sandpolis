@@ -114,22 +114,38 @@ pub enum DesktopStreamResponse {
     Frame(DesktopStreamOutputEvent),
     /// Stream has stopped
     Stopped,
+    /// Stream could not be started, or broke off, and why
+    Failed(String),
 }
 
 /// Whether `response` is a frame, which every desktop stream responder sends
 /// unreliably: a frame is worth nothing once the next exists, so it goes as
 /// datagrams that congestion drops rather than queueing behind the frames
 /// before it. Every frame is the whole screen, so a lost one is made good by
-/// the next. `Started` and `Stopped` stay reliable.
+/// the next. Everything else stays reliable.
 #[cfg(any(feature = "agent", all(feature = "server", feature = "probe")))]
 pub(crate) fn is_frame(response: &DesktopStreamResponse) -> bool {
     matches!(response, DesktopStreamResponse::Frame(_))
 }
 
+/// The last response of a stream whose session ended with `result`. A viewer
+/// has nothing else to go by: the log this also writes is on another machine.
+#[cfg(any(feature = "agent", all(feature = "server", feature = "probe")))]
+pub(crate) fn last_response(result: anyhow::Result<()>) -> DesktopStreamResponse {
+    match result {
+        Ok(()) => DesktopStreamResponse::Stopped,
+        Err(e) => {
+            let reason = format!("{e:#}");
+            tracing::warn!(%reason, "Desktop stream failed");
+            DesktopStreamResponse::Failed(reason)
+        }
+    }
+}
+
 #[cfg(feature = "agent")]
 mod agent {
     use super::*;
-    use anyhow::Result;
+    use anyhow::{Context, Result};
     use sandpolis_instance::network::StreamResponder;
     use sandpolis_macros::Stream;
     use std::sync::Arc;
@@ -177,15 +193,14 @@ mod agent {
                     std::thread::Builder::new()
                         .name("desktop-capture".into())
                         .spawn(move || {
-                            if let Err(e) = capture_loop(
+                            let result = capture_loop(
                                 desktop_uuid,
                                 color_mode,
                                 compression_mode,
                                 capture_stop,
-                                sender,
-                            ) {
-                                warn!(error = %e, "Desktop capture loop failed");
-                            }
+                                sender.clone(),
+                            );
+                            let _ = sender.blocking_send(last_response(result));
                         })?;
                 }
                 DesktopStreamRequest::Input(event) => {
@@ -276,14 +291,10 @@ mod agent {
                     // No new frame available yet.
                     std::thread::sleep(Duration::from_millis(16));
                 }
-                Err(e) => {
-                    warn!(error = %e, "Frame capture error");
-                    break;
-                }
+                Err(e) => return Err(e).context("Failed to capture a frame"),
             }
         }
 
-        let _ = sender.blocking_send(DesktopStreamResponse::Stopped);
         debug!("Desktop capture loop ended");
         Ok(())
     }
@@ -386,6 +397,7 @@ mod client {
     use anyhow::{Result, bail};
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_macros::Stream;
+    use tokio::sync::mpsc::error::TryRecvError;
     use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender, unbounded_channel};
 
     /// A decoded RGBA8 frame ready to upload to a GUI texture.
@@ -402,6 +414,70 @@ mod client {
         Started { width: u32, height: u32 },
         Frame(DesktopFrame),
         Stopped,
+        Failed(String),
+    }
+
+    impl DesktopStreamEvent {
+        /// The event for `response`, whichever kind of stream it came over.
+        pub(crate) fn decode(response: DesktopStreamResponse) -> Result<Self> {
+            Ok(match response {
+                DesktopStreamResponse::Started { width, height } => Self::Started {
+                    width: width.max(0) as u32,
+                    height: height.max(0) as u32,
+                },
+                DesktopStreamResponse::Frame(frame) => Self::Frame(decode_frame(&frame)?),
+                DesktopStreamResponse::Stopped => Self::Stopped,
+                DesktopStreamResponse::Failed(reason) => Self::Failed(reason),
+            })
+        }
+    }
+
+    /// What arrived on a stream since a viewer last looked.
+    #[derive(Default)]
+    pub struct DesktopStreamUpdate {
+        /// Remote display dimensions, if they were reported.
+        pub size: Option<(u32, u32)>,
+        /// The most recent frame; the ones it replaced are skipped.
+        pub frame: Option<DesktopFrame>,
+        /// Set once the stream is over, to what the user should be told.
+        pub ended: Option<String>,
+    }
+
+    impl DesktopStreamUpdate {
+        /// Take everything waiting in `events`.
+        pub fn drain(events: &mut UnboundedReceiver<DesktopStreamEvent>) -> Self {
+            let mut update = Self::default();
+            while update.ended.is_none() {
+                match events.try_recv() {
+                    Ok(DesktopStreamEvent::Started { width, height }) => {
+                        update.size = Some((width, height));
+                    }
+                    Ok(DesktopStreamEvent::Frame(frame)) => {
+                        if frame.width > 0 && frame.height > 0 {
+                            update.size = Some((frame.width, frame.height));
+                            update.frame = Some(frame);
+                        }
+                    }
+                    Ok(DesktopStreamEvent::Stopped) => {
+                        update.ended = Some("The remote end stopped the stream".into());
+                    }
+                    Ok(DesktopStreamEvent::Failed(reason)) => {
+                        update.ended = Some(format!("Stream failed: {reason}"));
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    // The requester is dropped with its stream, which is how a
+                    // server that can't or won't carry it answers.
+                    Err(TryRecvError::Disconnected) => {
+                        update.ended = Some(
+                            "Stream closed: the target is unreachable, or the logged-in user \
+                             lacks permission"
+                                .into(),
+                        );
+                    }
+                }
+            }
+            update
+        }
     }
 
     /// Client side of a desktop stream: decodes incoming frames and forwards
@@ -424,18 +500,8 @@ mod client {
         type Out = DesktopStreamRequest;
 
         async fn on_message(&self, response: Self::In, _tx: Sender<Self::Out>) -> Result<()> {
-            let event = match response {
-                DesktopStreamResponse::Started { width, height } => DesktopStreamEvent::Started {
-                    width: width.max(0) as u32,
-                    height: height.max(0) as u32,
-                },
-                DesktopStreamResponse::Frame(frame) => {
-                    DesktopStreamEvent::Frame(decode_frame(&frame)?)
-                }
-                DesktopStreamResponse::Stopped => DesktopStreamEvent::Stopped,
-            };
             // GUI receiver may be gone (controller closed); dropping is fine.
-            let _ = self.events.send(event);
+            let _ = self.events.send(DesktopStreamEvent::decode(response)?);
             Ok(())
         }
     }
@@ -514,7 +580,9 @@ mod client {
 }
 
 #[cfg(feature = "client")]
-pub use client::{DesktopFrame, DesktopStreamEvent, DesktopStreamRequester, decode_frame};
+pub use client::{
+    DesktopFrame, DesktopStreamEvent, DesktopStreamRequester, DesktopStreamUpdate, decode_frame,
+};
 
 #[cfg(test)]
 mod test_desktop_session {
@@ -595,5 +663,66 @@ mod test_desktop_session {
         };
         let frame = decode_frame(&event).unwrap();
         assert_eq!(frame.rgba, vec![10, 20, 30, 255]);
+    }
+
+    /// A session that breaks tells the viewer why, causes included.
+    #[cfg(any(feature = "agent", all(feature = "server", feature = "probe")))]
+    #[test]
+    fn a_failed_session_reports_its_whole_error() {
+        assert!(matches!(
+            last_response(Ok(())),
+            DesktopStreamResponse::Stopped
+        ));
+
+        let error = anyhow::anyhow!("connection refused").context("Failed to connect");
+        let DesktopStreamResponse::Failed(reason) = last_response(Err(error)) else {
+            panic!("an error is a failure");
+        };
+        assert_eq!(reason, "Failed to connect: connection refused");
+    }
+
+    /// However a stream ends, the viewer finds out, and still gets what came
+    /// before the end.
+    #[cfg(feature = "client")]
+    #[tokio::test]
+    async fn a_viewer_learns_that_its_stream_is_over() {
+        use sandpolis_instance::network::StreamRequester;
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let started = || DesktopStreamResponse::Started {
+            width: 4,
+            height: 2,
+        };
+
+        // Nothing yet, then running.
+        let (requester, mut events) = DesktopStreamRequester::channel();
+        assert!(DesktopStreamUpdate::drain(&mut events).ended.is_none());
+        requester.on_message(started(), tx.clone()).await.unwrap();
+        let update = DesktopStreamUpdate::drain(&mut events);
+        assert_eq!(update.size, Some((4, 2)));
+        assert!(update.ended.is_none());
+
+        // The responder says why.
+        requester.on_message(started(), tx.clone()).await.unwrap();
+        requester
+            .on_message(DesktopStreamResponse::Failed("no display".into()), tx.clone())
+            .await
+            .unwrap();
+        let update = DesktopStreamUpdate::drain(&mut events);
+        assert_eq!(update.size, Some((4, 2)));
+        assert!(update.ended.unwrap().contains("no display"));
+
+        // The responder is done.
+        let (requester, mut events) = DesktopStreamRequester::channel();
+        requester
+            .on_message(DesktopStreamResponse::Stopped, tx)
+            .await
+            .unwrap();
+        assert!(DesktopStreamUpdate::drain(&mut events).ended.is_some());
+
+        // The stream was closed without an answer, which drops the requester.
+        let (requester, mut events) = DesktopStreamRequester::channel();
+        drop(requester);
+        assert!(DesktopStreamUpdate::drain(&mut events).ended.is_some());
     }
 }

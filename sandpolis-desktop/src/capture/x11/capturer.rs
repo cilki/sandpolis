@@ -72,7 +72,7 @@ impl Capturer {
         &self.display
     }
 
-    fn get_image(&self) {
+    fn get_image(&self) -> io::Result<()> {
         let rect = self.display.rect();
         unsafe {
             let request = xcb_shm_get_image_unchecked(
@@ -89,12 +89,20 @@ impl Capturer {
             );
             let response =
                 xcb_shm_get_image_reply(self.display.server().raw(), request, ptr::null_mut());
+            // Without a reply the buffer still holds the previous image, which
+            // would pass for a screen that never changes again.
+            if response.is_null() {
+                return Err(io::Error::other(
+                    "the X server sent no image: it exited, or the display was resized",
+                ));
+            }
             libc::free(response as *mut _);
         }
+        Ok(())
     }
 
     pub fn frame(&mut self) -> std::io::Result<&[u8]> {
-        self.get_image();
+        self.get_image()?;
         let result = unsafe { slice::from_raw_parts(self.buffer, self.size) };
         crate::capture::would_block_if_equal(&mut self.saved_raw_data, result)?;
         Ok(result)

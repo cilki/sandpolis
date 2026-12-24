@@ -28,8 +28,8 @@ use tokio::sync::mpsc::{Receiver, Sender, UnboundedReceiver, channel};
 use tracing::warn;
 
 use crate::session::{
-    DesktopFrame, DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamEvent,
-    DesktopStreamInputEvent, DesktopStreamRequest, DesktopStreamRequester,
+    DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamEvent,
+    DesktopStreamInputEvent, DesktopStreamRequest, DesktopStreamRequester, DesktopStreamUpdate,
 };
 
 /// Render-time state mutated during the `&self` render pass.
@@ -41,20 +41,26 @@ struct RenderState {
     last_fps_update: Instant,
 }
 
+/// An open stream; dropping it closes the stream.
+struct Session {
+    /// Decoded frames/state from the relayed stream, drained each render.
+    events: UnboundedReceiver<DesktopStreamEvent>,
+    /// Outbound input/Stop to the agent.
+    outbound: Sender<DesktopStreamRequest>,
+    /// Remote display dimensions, once known.
+    size: Option<(u32, u32)>,
+}
+
 /// A terminal desktop viewer for a single agent.
 pub struct DesktopViewerWidget {
     instance: InstanceId,
-    connected: bool,
-    status_message: String,
     /// Terminal cell size used to build the image protocol.
     font_size: ratatui_image::FontSize,
-    /// Decoded frames/state from the relayed stream, drained each render.
-    events: Mutex<Option<UnboundedReceiver<DesktopStreamEvent>>>,
-    /// Remote display dimensions, once known.
-    size: Mutex<Option<(u32, u32)>>,
+    /// The stream being shown, until it ends or the user disconnects.
+    session: Mutex<Option<Session>>,
+    /// What the status line says while there is no session.
+    idle_status: Mutex<String>,
     render: Mutex<RenderState>,
-    /// Outbound input/Stop to the agent; dropping it closes the stream.
-    outbound: Option<Sender<DesktopStreamRequest>>,
 }
 
 impl DesktopViewerWidget {
@@ -67,26 +73,19 @@ impl DesktopViewerWidget {
 
         Self {
             instance,
-            connected: false,
-            status_message: "Press Space to connect".to_string(),
             font_size,
-            events: Mutex::new(None),
-            size: Mutex::new(None),
+            session: Mutex::new(None),
+            idle_status: Mutex::new("Not connected".to_string()),
             render: Mutex::new(RenderState {
                 image_state: None,
                 fps: 0,
                 frame_count: 0,
                 last_fps_update: Instant::now(),
             }),
-            outbound: None,
         }
     }
 
     fn connect(&mut self) {
-        if self.connected {
-            return;
-        }
-
         let (requester, events) = DesktopStreamRequester::channel();
         let (outbound, outbound_rx) = channel(64);
         let initial = DesktopStreamRequest::Start {
@@ -96,28 +95,67 @@ impl DesktopViewerWidget {
         };
         spawn_desktop_stream(self.instance, requester, initial, outbound_rx);
 
-        *self.events.lock().unwrap() = Some(events);
-        self.outbound = Some(outbound);
-        self.connected = true;
-        self.status_message = "Connecting…".to_string();
+        *self.session.lock().unwrap() = Some(Session {
+            events,
+            outbound,
+            size: None,
+        });
+    }
+
+    fn connected(&self) -> bool {
+        self.session.lock().unwrap().is_some()
     }
 
     fn disconnect(&mut self) {
-        if let Some(tx) = &self.outbound {
-            let _ = tx.try_send(DesktopStreamRequest::Stop);
+        if let Some(session) = self.session.lock().unwrap().take() {
+            let _ = session.outbound.try_send(DesktopStreamRequest::Stop);
         }
-        self.outbound = None;
-        *self.events.lock().unwrap() = None;
-        *self.size.lock().unwrap() = None;
         self.render.lock().unwrap().image_state = None;
-        self.connected = false;
-        self.status_message = "Disconnected".to_string();
+        *self.idle_status.lock().unwrap() = "Disconnected".to_string();
+    }
+
+    /// Take in what arrived since the last render, and let go of the session if
+    /// that includes its end.
+    fn update(&self) {
+        let mut guard = self.session.lock().unwrap();
+        let Some(session) = guard.as_mut() else {
+            return;
+        };
+        let update = DesktopStreamUpdate::drain(&mut session.events);
+        let mut render = self.render.lock().unwrap();
+
+        if let Some(reason) = update.ended {
+            *guard = None;
+            render.image_state = None;
+            *self.idle_status.lock().unwrap() = reason;
+            return;
+        }
+        if update.size.is_some() {
+            session.size = update.size;
+        }
+        if let Some(frame) = update.frame
+            && let Some(img) = image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+        {
+            render.frame_count += 1;
+            let now = Instant::now();
+            if now.duration_since(render.last_fps_update).as_secs() >= 1 {
+                render.fps = render.frame_count;
+                render.frame_count = 0;
+                render.last_fps_update = now;
+            }
+            render.image_state = Some(StatefulProtocol::new(
+                image::DynamicImage::ImageRgba8(img),
+                self.font_size,
+                Some(Rgba([0, 0, 0, 255])),
+                StatefulProtocolType::Halfblocks(Halfblocks::default()),
+            ));
+        }
     }
 
     /// Forward an input event to the remote desktop.
     fn send_input(&self, event: DesktopStreamInputEvent) {
-        if let Some(tx) = &self.outbound {
-            let _ = tx.try_send(DesktopStreamRequest::Input(event));
+        if let Some(session) = self.session.lock().unwrap().as_ref() {
+            let _ = session.outbound.try_send(DesktopStreamRequest::Input(event));
         }
     }
 }
@@ -148,53 +186,18 @@ fn key_char(code: KeyCode) -> Option<char> {
 
 impl WidgetRef for DesktopViewerWidget {
     fn render_ref(&self, area: Rect, buf: &mut Buffer) {
-        // Drain decoded events, coalescing to the most recent frame.
-        if let Ok(mut guard) = self.events.lock()
-            && let Some(rx) = guard.as_mut() {
-                let mut latest: Option<DesktopFrame> = None;
-                while let Ok(event) = rx.try_recv() {
-                    match event {
-                        DesktopStreamEvent::Started { width, height } => {
-                            *self.size.lock().unwrap() = Some((width, height));
-                        }
-                        DesktopStreamEvent::Frame(frame) => latest = Some(frame),
-                        DesktopStreamEvent::Stopped => {}
-                    }
-                }
-
-                if let Some(frame) = latest
-                    && frame.width > 0 && frame.height > 0 {
-                        *self.size.lock().unwrap() = Some((frame.width, frame.height));
-                        if let Some(img) =
-                            image::RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                        {
-                            let mut r = self.render.lock().unwrap();
-                            r.frame_count += 1;
-                            let now = Instant::now();
-                            if now.duration_since(r.last_fps_update).as_secs() >= 1 {
-                                r.fps = r.frame_count;
-                                r.frame_count = 0;
-                                r.last_fps_update = now;
-                            }
-                            r.image_state = Some(StatefulProtocol::new(
-                                image::DynamicImage::ImageRgba8(img),
-                                self.font_size,
-                                Some(Rgba([0, 0, 0, 255])),
-                                StatefulProtocolType::Halfblocks(Halfblocks::default()),
-                            ));
-                        }
-                    }
-            }
+        self.update();
+        let connected = self.connected();
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(3)])
+            .constraints([Constraint::Min(3), Constraint::Length(4)])
             .split(area);
 
         let viewer_block = Block::default()
             .title("Desktop Viewer")
             .borders(Borders::ALL)
-            .border_style(if self.connected {
+            .border_style(if connected {
                 Style::default().fg(Color::Green)
             } else {
                 Style::default().fg(Color::Red)
@@ -207,7 +210,7 @@ impl WidgetRef for DesktopViewerWidget {
             if let Some(state) = r.image_state.as_mut() {
                 StatefulWidget::render(StatefulImage::default(), viewer_inner, buf, state);
             } else {
-                let hint = if self.connected {
+                let hint = if connected {
                     "Waiting for frames…"
                 } else {
                     "Press Space to connect"
@@ -217,14 +220,14 @@ impl WidgetRef for DesktopViewerWidget {
         }
 
         // Status bar: stream state plus controls.
-        let state_line = match (self.connected, *self.size.lock().unwrap()) {
-            (true, Some((w, h))) => {
+        let state_line = match self.session.lock().unwrap().as_ref().map(|s| s.size) {
+            Some(Some((w, h))) => {
                 format!("Streaming {}×{} @ {} fps", w, h, self.render.lock().unwrap().fps)
             }
-            (true, None) => "Connecting…".to_string(),
-            (false, _) => self.status_message.clone(),
+            Some(None) => "Connecting…".to_string(),
+            None => self.idle_status.lock().unwrap().clone(),
         };
-        let controls = if self.connected {
+        let controls = if connected {
             "Ctrl+C=Disconnect, keys forwarded to remote"
         } else {
             "Space=Connect, q=Quit"
@@ -255,14 +258,14 @@ impl EventHandler for DesktopViewerWidget {
             && key.kind == KeyEventKind::Press {
                 // Ctrl+C disconnects; if already disconnected, let it bubble to quit.
                 if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                    if self.connected {
+                    if self.connected() {
                         self.disconnect();
                         return None;
                     }
                     return Some(event);
                 }
 
-                if !self.connected {
+                if !self.connected() {
                     if matches!(key.code, KeyCode::Char(' ') | KeyCode::Enter) {
                         self.connect();
                         return None;

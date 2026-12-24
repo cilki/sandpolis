@@ -29,9 +29,9 @@ mod server {
     use super::*;
     use crate::session::{
         DesktopStreamColorMode, DesktopStreamCompressionMode, DesktopStreamOutputEvent,
-        DesktopStreamPointerButton,
+        DesktopStreamPointerButton, last_response,
     };
-    use anyhow::{Result, bail};
+    use anyhow::{Context, Result, anyhow, bail};
     use sandpolis_instance::network::StreamResponder;
     use sandpolis_macros::Stream;
     use sandpolis_probe::config::VncProbeConfig;
@@ -76,13 +76,13 @@ mod server {
                         .ok()
                         .and_then(|devices| devices.iter().find(|d| d.id.body() == device_id).cloned())
                     else {
-                        warn!("VNC stream requested for unregistered device {device_id}");
-                        let _ = sender.send(DesktopStreamResponse::Stopped).await;
+                        let result = Err(anyhow!("no device {device_id} is registered"));
+                        let _ = sender.send(last_response(result)).await;
                         return Ok(());
                     };
                     let Some(config) = device.device.vnc.clone() else {
-                        warn!("Device {device_id} has no VNC configuration");
-                        let _ = sender.send(DesktopStreamResponse::Stopped).await;
+                        let result = Err(anyhow!("device {device_id} has no VNC configuration"));
+                        let _ = sender.send(last_response(result)).await;
                         return Ok(());
                     };
 
@@ -95,12 +95,8 @@ mod server {
                     std::thread::Builder::new()
                         .name("probe-vnc".into())
                         .spawn(move || {
-                            if let Err(e) =
-                                vnc_loop(config, ip, input_rx, stop, sender.clone())
-                            {
-                                warn!(error = %e, "VNC probe stream failed");
-                            }
-                            let _ = sender.blocking_send(DesktopStreamResponse::Stopped);
+                            let result = vnc_loop(config, ip, input_rx, stop, sender.clone());
+                            let _ = sender.blocking_send(last_response(result));
                         })?;
                 }
                 VncStreamRequest::Input(event) => {
@@ -227,7 +223,8 @@ mod server {
         };
         let port = config.port.unwrap_or(5900);
 
-        let stream = TcpStream::connect((host.as_str(), port))?;
+        let stream = TcpStream::connect((host.as_str(), port))
+            .with_context(|| format!("Failed to connect to {host}:{port}"))?;
         let password = config.password.clone();
         let mut client = vnc::Client::from_tcp_stream(stream, true, move |methods| {
             // VNC passwords are truncated to 8 bytes; the crate applies the DES
@@ -312,10 +309,10 @@ mod server {
                     // One frame per update batch, not one per rectangle.
                     vnc::client::Event::EndOfFrame => frame_ready = true,
                     vnc::client::Event::Disconnected(error) => {
-                        if let Some(error) = error {
-                            warn!(error = %error, "VNC device disconnected");
-                        }
-                        return Ok(());
+                        return match error {
+                            Some(error) => Err(anyhow!("the device disconnected: {error}")),
+                            None => Ok(()),
+                        };
                     }
                     // Cursor shape, colour maps and the bell have nowhere to go
                     // in the desktop subsystem's frame format.
@@ -444,7 +441,7 @@ pub use server::VncStreamResponder;
 #[cfg(all(feature = "client", feature = "probe"))]
 mod client {
     use super::*;
-    use crate::session::{DesktopStreamEvent, decode_frame};
+    use crate::session::DesktopStreamEvent;
     use anyhow::Result;
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_macros::Stream;
@@ -471,18 +468,8 @@ mod client {
         type Out = VncStreamRequest;
 
         async fn on_message(&self, response: Self::In, _tx: Sender<Self::Out>) -> Result<()> {
-            let event = match response {
-                DesktopStreamResponse::Started { width, height } => DesktopStreamEvent::Started {
-                    width: width.max(0) as u32,
-                    height: height.max(0) as u32,
-                },
-                DesktopStreamResponse::Frame(frame) => {
-                    DesktopStreamEvent::Frame(decode_frame(&frame)?)
-                }
-                DesktopStreamResponse::Stopped => DesktopStreamEvent::Stopped,
-            };
             // GUI receiver may be gone (controller closed); dropping is fine.
-            let _ = self.events.send(event);
+            let _ = self.events.send(DesktopStreamEvent::decode(response)?);
             Ok(())
         }
     }
@@ -490,3 +477,53 @@ mod client {
 
 #[cfg(all(feature = "client", feature = "probe"))]
 pub use client::VncStreamRequester;
+
+#[cfg(all(test, feature = "server", feature = "probe"))]
+mod test_vnc_stream {
+    use super::*;
+    use sandpolis_instance::network::StreamResponder;
+    use sandpolis_instance::{InstanceId, InstanceType};
+    use sandpolis_probe::config::{DeviceConfig, VncProbeConfig};
+    use sandpolis_probe::{ProbeId, REGISTERED_DEVICES, RegisteredDevice};
+    use std::net::TcpListener;
+
+    /// A device that can't be reached ends the stream with the reason, which is
+    /// all the viewer has to show for it.
+    #[tokio::test]
+    async fn an_unreachable_device_is_reported() {
+        // A port nobody listens on any more.
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let id = ProbeId::random();
+        REGISTERED_DEVICES.write().unwrap().push(RegisteredDevice {
+            id,
+            gateway: InstanceId::random(InstanceType::Server),
+            device: DeviceConfig {
+                vnc: Some(VncProbeConfig {
+                    port: Some(port),
+                    ..Default::default()
+                }),
+                ip: "127.0.0.1".parse().unwrap(),
+                ..Default::default()
+            },
+        });
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        VncStreamResponder::default()
+            .on_message(
+                VncStreamRequest::Start {
+                    device_id: id.body(),
+                },
+                tx,
+            )
+            .await
+            .unwrap();
+        let Some(DesktopStreamResponse::Failed(reason)) = rx.recv().await else {
+            panic!("the first response should be the failure");
+        };
+        assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
+    }
+}
