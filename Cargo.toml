@@ -140,7 +140,9 @@ bevy = { version = "0.20.1", features = [
   # `DiagnosticsOverlay` (F3 in the client) moved behind this in 0.20
   "render_dev_tools",
 ] }
-bevy_svg = { git = "https://github.com/Weasy666/bevy_svg", rev = "844cd956ea2ffd78020b87098e43c20dd7d59297", features = ["2d"] }
+# Keep on the version gesso uses: its plugin registers the `Svg` asset that our
+# own node systems look up, which has to be the same type.
+bevy_svg = { version = "0.20.0", features = ["2d"] }
 bevy_rapier2d = "0.37.0"
 bevy_ui_widgets = { version = "0.20.1" }
 # The world view. Lives in a sibling checkout for now; point this at a git

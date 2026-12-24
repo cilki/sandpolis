@@ -13,6 +13,10 @@ use bevy::{
         MonitorSelection, PostUpdate, Query, Res, ResMut, Startup, Update, Vec3, Window,
         WindowPlugin, default, info,
     },
+    render::{
+        RenderPlugin,
+        settings::{WgpuFeatures, WgpuSettings},
+    },
     window::{AppLifecycle, WindowMode},
 };
 use gesso::GessoPlugins;
@@ -121,6 +125,20 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
                     recognize_rotation_gesture: true,
                     ..default()
                 }),
+                ..default()
+            })
+            .set(RenderPlugin {
+                render_creation: WgpuSettings {
+                    // Bevy asks for every feature the adapter reports, and wgpu
+                    // reports this one from the driver's list of matrix types
+                    // without checking that the driver supports it. Mesa's
+                    // software renderer fills in the list either way, so on a
+                    // machine without a GPU the device couldn't be created.
+                    // Nothing here uses it.
+                    disabled_features: Some(WgpuFeatures::EXPERIMENTAL_COOPERATIVE_MATRIX),
+                    ..default()
+                }
+                .into(),
                 ..default()
             })
             .disable::<bevy::log::LogPlugin>(),

@@ -157,8 +157,7 @@ fn spawn_probe_icon(
                 ProbeNodeSvg,
             ))
             .id(),
-        // Sprites are center-anchored and `custom_size` does the scaling, so this
-        // needs none of the manual recentring the SVG path does.
+        // `custom_size` does the scaling, so this doesn't wait on `NeedsScaling`.
         ProbeNodeIcon::Thumbnail(handle) => commands
             .spawn((
                 Sprite {
@@ -195,10 +194,6 @@ pub fn scale_probe_node_svgs(
             if max_dimension > 0.0 {
                 let scale = PROBE_NODE_VISUAL_DIAMETER / max_dimension;
                 transform.scale = Vec3::splat(scale);
-
-                let scaled_size = svg_size * scale;
-                transform.translation.x = -scaled_size.x / 2.0;
-                transform.translation.y = scaled_size.y / 2.0;
 
                 commands.entity(entity).remove::<NeedsScaling>();
             }
@@ -1622,5 +1617,24 @@ impl Plugin for ProbeClientPlugin {
                     });
                 }),
         );
+    }
+}
+
+#[cfg(test)]
+mod test_gui {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy_svg::prelude::Svg;
+
+    /// gesso's plugin is what registers the `Svg` asset, so if the two crates
+    /// depend on different versions of `bevy_svg`, [`scale_probe_node_svgs`]
+    /// asks for a resource that doesn't exist and the GUI panics as it starts.
+    #[test]
+    fn gesso_uses_the_same_svg_type() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Svg>>();
+        world
+            .run_system_once(gesso::node::scale_node_svgs)
+            .expect("gesso depends on another version of bevy_svg");
     }
 }

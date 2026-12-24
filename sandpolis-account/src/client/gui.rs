@@ -288,8 +288,7 @@ fn spawn_account_icon(
                 AccountNodeSvg,
             ))
             .id(),
-        // Sprites are center-anchored and `custom_size` does the scaling, so
-        // this needs none of the manual recentring the SVG path does.
+        // `custom_size` does the scaling, so this doesn't wait on `NeedsScaling`.
         AccountNodeIcon::Favicon(handle) => commands
             .spawn((
                 Sprite {
@@ -443,11 +442,6 @@ fn scale_account_node_svgs(
             if max_dimension > 0.0 {
                 let scale = ACCOUNT_NODE_DIAMETER / max_dimension;
                 transform.scale = Vec3::splat(scale);
-
-                // SVGs render from their top-left, so recenter manually.
-                let scaled = svg.size * scale;
-                transform.translation.x = -scaled.x / 2.0;
-                transform.translation.y = scaled.y / 2.0;
 
                 commands.entity(entity).remove::<NeedsScaling>();
             }
