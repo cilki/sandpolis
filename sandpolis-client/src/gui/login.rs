@@ -501,12 +501,24 @@ fn spawn_login_modal(commands: &mut Commands, theme: &Theme, state: &LoginDialog
                                 theme.metrics.font_md,
                                 Role::Text,
                             ));
+                            if let Some(secret) = crate::totp::grouped_secret(otpauth_url) {
+                                p.spawn(text(
+                                    theme,
+                                    secret,
+                                    theme.metrics.font_sm,
+                                    Role::Text,
+                                ));
+                                p.spawn(muted(theme, "or as a link:", theme.metrics.font_sm));
+                            }
+                            // Wider than the dialog, with nowhere for a line
+                            // to break between words.
                             p.spawn(text(
                                 theme,
                                 otpauth_url.clone(),
                                 theme.metrics.font_sm,
                                 Role::Text,
-                            ));
+                            ))
+                            .insert(TextLayout::linebreak(LineBreak::AnyCharacter));
                             p.spawn(muted(theme, "One-time code", theme.metrics.font_sm));
                             p.spawn((LoginOtpInput, text_input(theme)));
                         }

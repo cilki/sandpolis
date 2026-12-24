@@ -11,6 +11,9 @@ pub mod service;
 pub mod sync;
 
 #[cfg(feature = "client")]
+mod totp;
+
+#[cfg(feature = "client")]
 pub mod gui;
 
 #[cfg(all(feature = "client", not(target_os = "android")))]

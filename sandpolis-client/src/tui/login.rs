@@ -105,22 +105,8 @@ const POPUP_WIDTH: u16 = 64;
 fn enrollment_lines(otpauth_url: &str, width: usize) -> Vec<String> {
     let mut lines = vec!["Add this secret to your authenticator app:".to_string()];
 
-    let secret = otpauth_url
-        .split_once('?')
-        .and_then(|(_, query)| {
-            query
-                .split('&')
-                .find_map(|param| param.strip_prefix("secret="))
-        })
-        .filter(|secret| !secret.is_empty());
-    if let Some(secret) = secret {
-        let groups: Vec<String> = secret
-            .chars()
-            .collect::<Vec<_>>()
-            .chunks(4)
-            .map(|group| group.iter().collect())
-            .collect();
-        lines.push(format!("  {}", groups.join(" ")));
+    if let Some(secret) = crate::totp::grouped_secret(otpauth_url) {
+        lines.push(format!("  {secret}"));
         lines.push(String::new());
         lines.push("or as a link:".to_string());
     }
