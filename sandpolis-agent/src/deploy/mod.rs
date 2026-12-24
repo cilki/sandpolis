@@ -8,8 +8,8 @@
 //! Deployment walks a fixed sequence of [`DeployStep`]s and reports each one
 //! back over the stream, so the client can show progress rather than a spinner
 //! that hides a two-minute upload. A host that already has an agent installed
-//! stops after [`DeployStep::Upload`]: rewriting its realm cert is the whole
-//! job.
+//! skips [`DeployStep::Service`]: its realm cert is rewritten and it's restarted
+//! to pick that up.
 //!
 //! A dry run walks the read-only prefix of the same sequence — connect, probe,
 //! certificate validation — and then reports what a real deployment would do
@@ -105,9 +105,10 @@ pub enum DeployStep {
     Certificate,
     /// Write the realm cert to the target's data directory.
     Upload,
-    /// Upload the agent binary and install its systemd unit.
+    /// Upload the agent binary and install its systemd unit, whichever of them
+    /// the target is missing.
     Service,
-    /// Enable and start the service.
+    /// Start the service, or restart one that was already there.
     Start,
 }
 
@@ -143,7 +144,7 @@ pub enum DeployStreamResponse {
     /// A step finished successfully.
     Done { step: DeployStep },
     /// The deployment finished. `reconfigured` means the target already had an
-    /// agent, so only its realm cert was rewritten.
+    /// agent, which was restarted with its new realm cert.
     Finished { reconfigured: bool },
     /// The deployment failed during `step` and has stopped.
     Failed { step: DeployStep, message: String },
@@ -153,8 +154,8 @@ pub enum DeployStreamResponse {
         os: String,
         /// Machine architecture as `uname -m` reports it.
         arch: String,
-        /// An agent is already installed; a real deploy would only rewrite
-        /// its realm cert.
+        /// An agent is already installed; a real deploy would rewrite its
+        /// realm cert and restart it.
         installed: bool,
         /// The mutations a real deployment would perform, in order.
         actions: Vec<String>,

@@ -582,7 +582,7 @@ fn poll_deploy_events(mut state: ResMut<DeployDialogState>) {
             DeployStreamResponse::Finished { reconfigured } => {
                 let message = if reconfigured {
                     format!(
-                        "{} already had an agent; its realm cert was rewritten.",
+                        "{} already had an agent; it was restarted with a new realm cert.",
                         state.host
                     )
                 } else {

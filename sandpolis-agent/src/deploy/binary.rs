@@ -6,8 +6,9 @@
 //! matter of calling [`install_binary_source`] at startup — the SSH path
 //! doesn't change.
 
+use crate::deploy::INSTALL_PATH;
 use crate::deploy::os::TargetOs;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow};
 use std::sync::OnceLock;
 
 /// Identifies the binary a particular target needs.
@@ -43,14 +44,18 @@ pub fn install_binary_source(source: impl AgentBinarySource) {
     let _ = SOURCE.set(Box::new(source));
 }
 
+fn unavailable(key: &AgentBinaryKey) -> anyhow::Error {
+    anyhow!(
+        "no prebuilt agent binary available for {key}. Put one at {INSTALL_PATH} \
+         on the target and deploy again to finish the installation."
+    )
+}
+
 /// The agent binary for `key`, or an error explaining that none is available.
 pub fn resolve(key: &AgentBinaryKey) -> Result<Vec<u8>> {
     match SOURCE.get() {
         Some(source) => source.resolve(key),
-        None => bail!(
-            "no prebuilt agent binary available for {key}. Install an agent on \
-             the target manually and deploy again to configure it."
-        ),
+        None => Err(unavailable(key)),
     }
 }
 
@@ -59,10 +64,7 @@ pub fn resolve(key: &AgentBinaryKey) -> Result<Vec<u8>> {
 pub fn check(key: &AgentBinaryKey) -> Result<()> {
     match SOURCE.get() {
         Some(source) => source.check(key),
-        None => bail!(
-            "no prebuilt agent binary available for {key}. Install an agent on \
-             the target manually and deploy again to configure it."
-        ),
+        None => Err(unavailable(key)),
     }
 }
 

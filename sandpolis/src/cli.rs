@@ -1208,7 +1208,7 @@ mod client {
                             serde_json::json!({"status": "deployed", "reconfigured": reconfigured})
                         );
                     } else if reconfigured {
-                        println!("{target_host} already had an agent; its realm cert was rewritten.");
+                        println!("{target_host} already had an agent; it was restarted with a new realm cert.");
                     } else {
                         println!("The agent is installed and running on {target_host}.");
                     }

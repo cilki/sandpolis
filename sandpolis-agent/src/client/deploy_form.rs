@@ -122,11 +122,18 @@ pub fn read_auth(key_path: Option<&str>, password: &str) -> Result<DeployAuth> {
     }
 }
 
-/// Whether the key at rest needs a passphrase, as far as its PEM armor says.
-/// OpenSSH-format keys hide their KDF in the base64, so an encrypted one slips
-/// through here and fails server-side with a decode error instead.
+/// How the body of every unencrypted OpenSSH-format key starts: the base64 of
+/// the `openssh-key-v1` magic followed by the cipher name `none`.
+const OPENSSH_UNENCRYPTED: &str = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUA";
+
+/// Whether the key at rest needs a passphrase. The older PEM formats say so in
+/// their armor, and an OpenSSH-format key (what `ssh-keygen` writes) names its
+/// cipher at the start of the body.
 pub fn key_looks_encrypted(pem: &str) -> bool {
-    pem.contains("ENCRYPTED")
+    match pem.split_once("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        Some((_, body)) => !body.trim_start().starts_with(OPENSSH_UNENCRYPTED),
+        None => pem.contains("ENCRYPTED"),
+    }
 }
 
 /// The first entry that isn't blank.
@@ -238,6 +245,29 @@ mod tests {
         assert!(matches!(
             read_auth(None, "hunter2").unwrap(),
             DeployAuth::Password(_)
+        ));
+    }
+
+    /// Headers of keys written by `ssh-keygen -t ed25519`, with and without a
+    /// passphrase, and by `ssh-keygen -m PEM` / `-m PKCS8` with one.
+    #[test]
+    fn encrypted_keys_are_recognized_in_every_format() {
+        let openssh = |body| format!("-----BEGIN OPENSSH PRIVATE KEY-----\n{body}\n");
+        assert!(key_looks_encrypted(&openssh(
+            "b3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABDnxtdEhU"
+        )));
+        assert!(!key_looks_encrypted(&openssh(
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+        )));
+
+        assert!(key_looks_encrypted(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+        ));
+        assert!(key_looks_encrypted(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\n"
+        ));
+        assert!(!key_looks_encrypted(
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIE"
         ));
     }
 

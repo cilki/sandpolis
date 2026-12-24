@@ -206,8 +206,8 @@ async fn deploy(
     progress
         .begin(DeployStep::Probe, "Identifying the target system")
         .await;
-    let (os, arch, installed) = probe(&session).await?;
-    if os == TargetOs::NixOs {
+    let host = probe(&session).await?;
+    if host.key.os == TargetOs::NixOs {
         bail!(
             "{} runs NixOS, where an agent installed into /opt would be outside \
              the system configuration that owns it. Add the agent to the host's \
@@ -215,7 +215,7 @@ async fn deploy(
             target.host
         );
     }
-    debug!(host = %target.host, os = %os, arch = %arch, installed, "Probed deploy target");
+    debug!(host = %target.host, probed = ?host, "Probed deploy target");
     progress.done().await;
 
     progress
@@ -228,86 +228,110 @@ async fn deploy(
     progress.done().await;
 
     if dry_run {
-        let mut actions = vec![format!("write the realm certificate to {REALM_FILE}")];
-        let mut blocker = None;
-        if !installed {
-            let key = AgentBinaryKey {
-                os: os.clone(),
-                arch: arch.clone(),
-            };
-            match crate::deploy::binary::check(&key) {
-                Ok(()) => {
-                    actions.push(format!(
-                        "upload the agent binary for {key} to {INSTALL_PATH}"
-                    ));
-                    actions.push(format!(
-                        "install {} and reload systemd",
-                        systemd::UNIT_PATH
-                    ));
-                    actions.push(format!("enable and start {}", systemd::UNIT_NAME));
-                }
-                Err(e) => blocker = Some(format!("{e:#}")),
-            }
+        return Ok(plan(host));
+    }
+    apply(&session, &host, realm_cert, progress).await?;
+
+    Ok(Outcome::Deployed {
+        reconfigured: host.installed,
+    })
+}
+
+/// What [`apply`] would do to `host`, for a dry run.
+fn plan(host: ProbedHost) -> Outcome {
+    let mut actions = vec![format!("write the realm certificate to {REALM_FILE}")];
+    let mut blocker = None;
+    if !host.installed {
+        match crate::deploy::binary::check(&host.key) {
+            Ok(()) => actions.push(format!(
+                "upload the agent binary for {} to {INSTALL_PATH}",
+                host.key
+            )),
+            Err(e) => blocker = Some(format!("{e:#}")),
         }
-        return Ok(Outcome::Planned {
-            os,
-            arch,
-            installed,
-            actions,
-            blocker,
-        });
+    }
+    // Nothing past a missing binary would be reached.
+    if blocker.is_none() {
+        if host.service {
+            actions.push(format!("restart {}", systemd::UNIT_NAME));
+        } else {
+            actions.push(format!("install {} and reload systemd", systemd::UNIT_PATH));
+            actions.push(format!("enable and start {}", systemd::UNIT_NAME));
+        }
     }
 
+    Outcome::Planned {
+        os: host.key.os,
+        arch: host.key.arch,
+        installed: host.installed,
+        actions,
+        blocker,
+    }
+}
+
+/// Make the changes a deployment is for: write the realm cert, install whatever
+/// of the agent and its service `host` lacks, and get the agent running on it.
+async fn apply(
+    session: &Handle<DeployHandler>,
+    host: &ProbedHost,
+    realm_cert: String,
+    progress: &mut Progress,
+) -> Result<()> {
     progress
         .begin(DeployStep::Upload, format!("Writing {REALM_FILE}"))
         .await;
-    upload(&session, REALM_FILE, "600", realm_cert.into_bytes()).await?;
+    upload(session, REALM_FILE, "600", realm_cert.into_bytes()).await?;
     progress.done().await;
 
-    // An agent that's already installed picks up the certificate we just wrote,
-    // so there is nothing left to install.
-    if installed {
-        return Ok(Outcome::Deployed { reconfigured: true });
+    // A binary without a service is what an operator who installed the agent by
+    // hand leaves, and also a deployment that failed in between the two.
+    if !host.service {
+        progress
+            .begin(DeployStep::Service, "Installing the agent and its service")
+            .await;
+        if !host.installed {
+            let binary = crate::deploy::binary::resolve(&host.key)?;
+            upload(session, INSTALL_PATH, "755", binary).await?;
+        }
+        upload(
+            session,
+            systemd::UNIT_PATH,
+            "644",
+            systemd::unit_file().into_bytes(),
+        )
+        .await?;
+        run_checked(session, "systemctl daemon-reload").await?;
+        run_checked(session, &format!("systemctl enable {}", systemd::UNIT_NAME)).await?;
+        progress.done().await;
     }
 
+    // An agent reads its realm cert once, when it starts, so one that's already
+    // running has to be restarted to see the certificate we just wrote. This
+    // starts a stopped one too.
     progress
-        .begin(DeployStep::Service, "Installing the agent and its service")
-        .await;
-    let key = AgentBinaryKey {
-        os: os.clone(),
-        arch: arch.clone(),
-    };
-    let binary = crate::deploy::binary::resolve(&key)?;
-    upload(&session, INSTALL_PATH, "755", binary).await?;
-    upload(
-        &session,
-        systemd::UNIT_PATH,
-        "644",
-        systemd::unit_file().into_bytes(),
-    )
-    .await?;
-    run_checked(&session, "systemctl daemon-reload").await?;
-    progress.done().await;
-
-    progress
-        .begin(DeployStep::Start, "Starting the agent")
+        .begin(
+            DeployStep::Start,
+            if host.service {
+                "Restarting the agent"
+            } else {
+                "Starting the agent"
+            },
+        )
         .await;
     run_checked(
-        &session,
-        &format!("systemctl enable --now {}", systemd::UNIT_NAME),
+        session,
+        &format!("systemctl restart {}", systemd::UNIT_NAME),
     )
     .await?;
     run_checked(
-        &session,
+        session,
         &format!("systemctl is-active --quiet {}", systemd::UNIT_NAME),
     )
     .await
     .context("the agent service did not stay running")?;
     progress.done().await;
 
-    Ok(Outcome::Deployed {
-        reconfigured: false,
-    })
+    Ok(())
 }
 
 /// Mint an agent certificate from `server`'s realm CA and render the realm cert
@@ -424,27 +448,57 @@ async fn connect(target: &DeployTarget) -> Result<Handle<DeployHandler>> {
     Ok(handle)
 }
 
-/// Identify the target's OS and architecture, and report whether an agent is
-/// already installed there.
-async fn probe(session: &Handle<DeployHandler>) -> Result<(TargetOs, String, bool)> {
-    // A host with no /etc/os-release leaves stdout empty, which classifies as
-    // unknown rather than failing the whole deployment.
-    let (_, release) = run_command(session, "cat /etc/os-release 2>/dev/null").await?;
-    let os = parse_os_release(&release);
-
-    let (status, arch) = run_command(session, "uname -m").await?;
-    if status != 0 {
-        bail!("could not determine the target's architecture");
-    }
-    let arch = arch.trim().to_string();
-
-    let (status, _) = run_command(session, &format!("test -x {INSTALL_PATH}")).await?;
-
-    Ok((os, arch, status == 0))
+/// What a target looks like before a deployment touches it.
+#[derive(Debug)]
+struct ProbedHost {
+    /// The binary this host would need.
+    key: AgentBinaryKey,
+    /// The agent binary is in place.
+    installed: bool,
+    /// The agent binary is in place and systemd has a unit for it. The unit
+    /// alone doesn't count, since there'd be nothing for it to run.
+    service: bool,
 }
 
-/// Run `command` and return its exit status and stdout.
-async fn run_command(session: &Handle<DeployHandler>, command: &str) -> Result<(u32, String)> {
+/// Identify the target's OS and architecture, and look for an agent that's
+/// already installed there.
+async fn probe(session: &Handle<DeployHandler>) -> Result<ProbedHost> {
+    // A host with no /etc/os-release leaves stdout empty, which classifies as
+    // unknown rather than failing the whole deployment.
+    let release = run_command(session, "cat /etc/os-release 2>/dev/null").await?;
+    let os = parse_os_release(&release.stdout);
+
+    let arch = run_command(session, "uname -m").await?;
+    if arch.status != 0 {
+        bail!("could not determine the target's architecture");
+    }
+    let arch = arch.stdout.trim().to_string();
+
+    let binary = run_command(session, &format!("test -x {INSTALL_PATH}")).await?;
+    let installed = binary.status == 0;
+    // `cat` finds the unit wherever it's installed, not just where we'd put it.
+    let service = installed
+        && run_command(session, &format!("systemctl cat {}", systemd::UNIT_NAME))
+            .await?
+            .status
+            == 0;
+
+    Ok(ProbedHost {
+        key: AgentBinaryKey { os, arch },
+        installed,
+        service,
+    })
+}
+
+/// How a remote command ended.
+struct CommandOutput {
+    status: u32,
+    stdout: String,
+    stderr: String,
+}
+
+/// Run `command` to completion, whatever its exit status.
+async fn run_command(session: &Handle<DeployHandler>, command: &str) -> Result<CommandOutput> {
     let mut channel = session.channel_open_session().await?;
     channel.exec(true, command).await?;
 
@@ -462,23 +516,23 @@ async fn run_command(session: &Handle<DeployHandler>, command: &str) -> Result<(
         }
     }
 
-    let status = status.ok_or_else(|| anyhow!("`{command}` exited without a status"))?;
-    if status != 0 && !stderr.is_empty() {
-        debug!(
-            command,
-            status,
-            stderr = %String::from_utf8_lossy(&stderr),
-            "Remote command failed"
-        );
-    }
-    Ok((status, String::from_utf8_lossy(&stdout).into_owned()))
+    Ok(CommandOutput {
+        status: status.ok_or_else(|| anyhow!("`{command}` exited without a status"))?,
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
 }
 
-/// Run `command`, failing if it exits non-zero.
+/// Run `command`, failing with what it printed if it exits non-zero.
 async fn run_checked(session: &Handle<DeployHandler>, command: &str) -> Result<()> {
-    let (status, _) = run_command(session, command).await?;
-    if status != 0 {
-        bail!("`{command}` exited with status {status}");
+    let output = run_command(session, command).await?;
+    if output.status != 0 {
+        let stderr = output.stderr.trim();
+        bail!(
+            "`{command}` exited with status {}{}{stderr}",
+            output.status,
+            if stderr.is_empty() { "" } else { ": " },
+        );
     }
     Ok(())
 }
@@ -531,3 +585,162 @@ impl RegisterResponders for DeployResponderRegistration {
 }
 
 inventory::submit!(ResponderRegistration(&DeployResponderRegistration));
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::Ed25519Keypair;
+    use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+    use russh::{Channel, ChannelId};
+    use std::sync::Mutex;
+
+    /// An SSH server that records what it's told to run. Everything succeeds
+    /// except the commands starting with one of `failing`.
+    #[derive(Clone)]
+    struct FakeHost {
+        commands: Arc<Mutex<Vec<String>>>,
+        failing: &'static [&'static str],
+    }
+
+    impl server::Handler for FakeHost {
+        type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).into_owned();
+            let failed = self.failing.iter().any(|f| command.starts_with(f));
+            self.commands.lock().unwrap().push(command.clone());
+
+            session.channel_success(channel)?;
+            if failed {
+                session.extended_data(channel, 1, b"it broke\n".to_vec())?;
+            } else if command == "uname -m" {
+                session.data(channel, b"x86_64\n".to_vec())?;
+            }
+            // An upload is answered once its content has arrived.
+            if !command.starts_with("install ") {
+                session.exit_status_request(channel, failed.into())?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: ChannelId,
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.exit_status_request(channel, 0)?;
+            session.close(channel)?;
+            Ok(())
+        }
+    }
+
+    /// Probe a [`FakeHost`] and apply a deployment to it. Returns how that went
+    /// and the commands that changed something.
+    async fn deploy_to(failing: &'static [&'static str]) -> (Result<()>, Vec<String>) {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let fake = FakeHost {
+            commands: commands.clone(),
+            failing,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let config = server::Config {
+                keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))],
+                ..Default::default()
+            };
+            let session = server::run_stream(Arc::new(config), stream, fake)
+                .await
+                .unwrap();
+            let _ = session.await;
+        });
+
+        let session = connect(&DeployTarget {
+            host: "127.0.0.1".into(),
+            port,
+            username: "root".into(),
+            auth: DeployAuth::Password("hunter2".into()),
+            fingerprint: None,
+        })
+        .await
+        .unwrap();
+        let host = probe(&session).await.unwrap();
+        commands.lock().unwrap().clear();
+
+        // Wide enough that nobody has to drain it.
+        let (sender, _events) = tokio::sync::mpsc::channel(32);
+        let mut progress = Progress {
+            sender,
+            step: DeployStep::Connect,
+        };
+        let result = apply(&session, &host, "cert".into(), &mut progress).await;
+        let commands = commands.lock().unwrap().clone();
+        (result, commands)
+    }
+
+    /// The agent only reads its realm cert at startup, so writing a new one and
+    /// leaving it running would keep it attached to the server it had.
+    #[tokio::test]
+    async fn an_installed_agent_is_restarted_onto_its_new_cert() {
+        let (result, commands) = deploy_to(&[]).await;
+        result.unwrap();
+        assert_eq!(
+            commands,
+            [
+                "install -D -m 600 /dev/stdin /var/lib/sandpolis/default.realm.pem",
+                "systemctl restart sandpolis-agent.service",
+                "systemctl is-active --quiet sandpolis-agent.service",
+            ]
+        );
+    }
+
+    /// An operator who put the binary there by hand still needs a service to
+    /// run it, and none of that takes a prebuilt binary.
+    #[tokio::test]
+    async fn a_binary_without_a_service_gets_one() {
+        let (result, commands) = deploy_to(&["systemctl cat"]).await;
+        result.unwrap();
+        assert_eq!(
+            commands,
+            [
+                "install -D -m 600 /dev/stdin /var/lib/sandpolis/default.realm.pem",
+                "install -D -m 644 /dev/stdin /etc/systemd/system/sandpolis-agent.service",
+                "systemctl daemon-reload",
+                "systemctl enable sandpolis-agent.service",
+                "systemctl restart sandpolis-agent.service",
+                "systemctl is-active --quiet sandpolis-agent.service",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_says_what_it_printed() {
+        let (result, _) = deploy_to(&["systemctl restart"]).await;
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "`systemctl restart sandpolis-agent.service` exited with status 1: it broke"
+        );
+    }
+}
