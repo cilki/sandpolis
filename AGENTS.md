@@ -151,8 +151,9 @@ sandpolis edit ./data/default.realm.ron
 sandpolis edit --realm ./ops.realm.pem
 ```
 
-Secrets in a realm config (`roniker::Secret` fields: an inline CA key and
-`server.location.key`) are written `Plaintext("..")` or `Encrypted("..")`. The
+Secrets in a realm config (`roniker::Secret` fields: an inline CA key,
+`server.location.key` and the probe devices' passwords) are written
+`Plaintext("..")` or `Encrypted("..")`. The
 passphrase comes from `$S7S_REALM_PASSPHRASE` and nowhere else. With it set, a
 server decrypts the config on load and encrypts every secret when it writes the
 file back, and `sandpolis edit` shows them in plaintext and saves them encrypted

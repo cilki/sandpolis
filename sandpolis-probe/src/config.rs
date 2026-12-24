@@ -1,3 +1,4 @@
+use roniker::Secret;
 // By the path it is defined at: the configuration LSP indexes `config.rs` files
 // only, and resolves a field's type through this import.
 use sandpolis_instance::realm::config::ServerUrl;
@@ -124,7 +125,8 @@ pub struct RdpProbeConfig {
     /// Username for authentication.
     pub username: Option<String>,
     /// Password for authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
     /// Domain for Windows authentication.
     pub domain: Option<String>,
 }
@@ -139,7 +141,8 @@ pub struct SshProbeConfig {
     /// Username for authentication.
     pub username: Option<String>,
     /// Password for authentication (if not using key).
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
     /// Path to private key file.
     pub private_key_path: Option<String>,
     /// SSH fingerprint for verification.
@@ -158,7 +161,8 @@ pub struct UpsProbeConfig {
     /// Username for NUT authentication.
     pub username: Option<String>,
     /// Password for NUT authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
 }
 
 /// VNC probe configuration.
@@ -169,7 +173,8 @@ pub struct VncProbeConfig {
     /// Port (default: 5900).
     pub port: Option<u16>,
     /// Password for VNC authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
 }
 
 /// Wake-on-LAN probe configuration.
@@ -201,7 +206,8 @@ pub struct HttpProbeConfig {
     /// Basic auth username.
     pub username: Option<String>,
     /// Basic auth password.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
 }
 
 /// IPMI probe configuration.
@@ -214,7 +220,8 @@ pub struct IpmiProbeConfig {
     /// Username for IPMI authentication.
     pub username: String,
     /// Password for IPMI authentication.
-    pub password: String,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret")]
+    pub password: Secret,
     /// IPMI interface type (lanplus, lan, etc.).
     pub interface_type: Option<String>,
 }
@@ -231,7 +238,8 @@ pub struct RtspProbeConfig {
     /// Username for RTSP authentication.
     pub username: Option<String>,
     /// Password for RTSP authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
     /// Transport protocol (udp, tcp).
     pub transport: Option<String>,
 }
@@ -252,11 +260,13 @@ pub struct SnmpProbeConfig {
     /// Auth protocol (for v3).
     pub auth_protocol: Option<String>,
     /// Auth password (for v3).
-    pub auth_password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub auth_password: Option<Secret>,
     /// Privacy protocol (for v3).
     pub priv_protocol: Option<String>,
     /// Privacy password (for v3).
-    pub priv_password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub priv_password: Option<Secret>,
 }
 
 /// SNMP version.
@@ -278,7 +288,8 @@ pub struct OnvifProbeConfig {
     /// Username for ONVIF authentication.
     pub username: Option<String>,
     /// Password for ONVIF authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
     /// Specific profile token to use.
     pub profile_token: Option<String>,
 }
@@ -331,7 +342,8 @@ pub struct SmbProbeConfig {
     /// Username for authentication.
     pub username: Option<String>,
     /// Password for authentication.
-    pub password: Option<String>,
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret_option")]
+    pub password: Option<Secret>,
     /// Workgroup or domain for authentication.
     pub domain: Option<String>,
 }
@@ -369,7 +381,7 @@ mod tests {
                         port: Some(554),
                         path: "stream1".into(),
                         username: Some("admin".into()),
-                        password: Some("hunter2".into()),
+                        password: Some(Secret::new("hunter2".into())),
                         transport: None,
                     }),
                     wol: Some(WolProbeConfig {
@@ -401,7 +413,7 @@ mod tests {
                     smb: Some(SmbProbeConfig {
                         share: "media".into(),
                         username: Some("probe".into()),
-                        password: Some("hunter2".into()),
+                        password: Some(Secret::new("hunter2".into())),
                         domain: Some("WORKGROUP".into()),
                         ..Default::default()
                     }),
@@ -410,8 +422,10 @@ mod tests {
             ],
         };
 
-        let serialized = ron::ser::to_string(&config).unwrap();
-        let parsed: ProbeManagerConfig = ron::from_str(&serialized).unwrap();
+        // The options a realm config is read and written with.
+        let options = sandpolis_instance::realm::config::ron_options();
+        let serialized = options.to_string(&config).unwrap();
+        let parsed: ProbeManagerConfig = options.from_str(&serialized).unwrap();
         assert_eq!(config, parsed);
     }
 }

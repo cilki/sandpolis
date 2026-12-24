@@ -18,6 +18,7 @@ openh264 = { version = "0.9", optional = true }
 pnet = { version = "0.35", optional = true }
 rasn-snmp = { version = "0.30.0", optional = true }
 retina = { version = "0.4", optional = true }
+roniker = { workspace = true }
 rups = { version = "0.6", optional = true }
 russh = { workspace = true, optional = true }
 sandpolis-instance = { path = "../sandpolis-instance", version = "0.0.1" }
@@ -48,7 +49,6 @@ sandpolis-client = { path = "../sandpolis-client", version = "0.0.1", optional =
 ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
-ron = { workspace = true }
 tempfile = { workspace = true }
 # SMB timestamps are `time` values; the unit tests build them directly.
 time = { workspace = true, features = ["macros"] }

@@ -739,6 +739,54 @@ mod test_realm_config {
         Ok(())
     }
 
+    /// Every probe credential is a secret: each is encrypted on write-back and
+    /// comes back as it was. One serialized the default way would come back as
+    /// a placeholder instead.
+    #[cfg(feature = "probe")]
+    #[test]
+    fn write_back_encrypts_probe_credentials() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("probes.realm.ron");
+        std::fs::write(
+            &path,
+            r#"(probe: (devices: [(
+                ip: "10.0.0.5",
+                rtsp: (path: "live", password: Plaintext("hunter-rtsp")),
+                ssh: (host: "", password: Plaintext("hunter-ssh")),
+                rdp: (host: "", password: Plaintext("hunter-rdp")),
+                vnc: (host: "", password: Plaintext("hunter-vnc")),
+                http: (url: "", password: Plaintext("hunter-http")),
+                ipmi: (host: "", username: "", password: Plaintext("hunter-ipmi")),
+                snmp: (
+                    host: "",
+                    version: V3,
+                    auth_password: Plaintext("hunter-auth"),
+                    priv_password: Plaintext("hunter-priv"),
+                ),
+                onvif: (host: "", password: Plaintext("hunter-onvif")),
+                ups: (host: "", ups_name: "", password: Plaintext("hunter-ups")),
+                smb: (share: "", password: Plaintext("hunter-smb")),
+            )]))"#,
+        )?;
+        let passphrase = Secret::new("correct horse".to_string());
+
+        let mut config = RealmConfig::load_with(&path, Some(passphrase.clone()))?;
+        let devices = config.probe.devices.clone();
+        // What registering another device does.
+        config.modify(|c| {
+            c.probe.devices.push(Default::default());
+            Ok(())
+        })?;
+
+        let written = std::fs::read_to_string(&path)?;
+        assert!(!written.contains("hunter"), "{written}");
+        assert_eq!(written.matches("Encrypted(").count(), 11, "{written}");
+
+        let reloaded = RealmConfig::load_with(&path, Some(passphrase))?;
+        assert_eq!(reloaded.probe.devices[..1], devices);
+        Ok(())
+    }
+
     /// Without a passphrase, secrets are written back as the plaintext they
     /// are, not as the placeholder a secret serializes as on its own.
     #[test]

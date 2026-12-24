@@ -969,7 +969,10 @@ fn start_rtsp_stream(device_id: u64, streams: &mut ProbeStreams) {
         url: build_rtsp_url(device.device.ip, &rtsp),
         transport: rtsp_transport(&rtsp),
         username: rtsp.username.clone(),
-        password: rtsp.password.clone(),
+        password: rtsp
+            .password
+            .as_ref()
+            .map(|password| password.expose().clone()),
     };
 
     streams.last_status.remove(&device_id);
@@ -1494,7 +1497,8 @@ fn on_register_submit(_activate: On<Activate>, mut state: ResMut<RegisterProbeDi
             port: state.rtsp_port.trim().parse::<u16>().ok(),
             path: state.rtsp_path.clone(),
             username: (!state.rtsp_user.is_empty()).then(|| state.rtsp_user.clone()),
-            password: (!state.rtsp_pass.is_empty()).then(|| state.rtsp_pass.clone()),
+            password: (!state.rtsp_pass.is_empty())
+                .then(|| roniker::Secret::new(state.rtsp_pass.clone())),
             transport: None,
         });
     }

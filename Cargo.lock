@@ -12944,7 +12944,7 @@ dependencies = [
  "rasn-snmp",
  "ratatui",
  "retina",
- "ron",
+ "roniker 0.7.0",
  "rups",
  "russh",
  "sandpolis-client",

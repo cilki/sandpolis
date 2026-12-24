@@ -214,8 +214,9 @@ mod server {
         )
         .await?;
 
+        let password = config.password.as_ref().map(|p| p.expose().as_str());
         let auth = if let Some(path) = config.private_key_path.as_deref() {
-            let key = load_secret_key(path, config.password.as_deref())?;
+            let key = load_secret_key(path, password)?;
             let hash_alg = handle.best_supported_rsa_hash().await?.flatten();
             handle
                 .authenticate_publickey(
@@ -225,7 +226,7 @@ mod server {
                 .await?
         } else {
             handle
-                .authenticate_password(&username, config.password.clone().unwrap_or_default())
+                .authenticate_password(&username, password.unwrap_or_default())
                 .await?
         };
         if !matches!(auth, AuthResult::Success) {

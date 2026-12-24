@@ -233,10 +233,10 @@ mod server {
                 .iter()
                 .any(|method| matches!(method, vnc::client::AuthMethod::Password));
             if offers_password
-                && let Some(password) = password.as_deref()
+                && let Some(password) = password.as_ref()
             {
                 let mut key = [0u8; 8];
-                for (slot, byte) in key.iter_mut().zip(password.bytes()) {
+                for (slot, byte) in key.iter_mut().zip(password.expose().bytes()) {
                     *slot = byte;
                 }
                 return Some(vnc::client::AuthChoice::Password(key));

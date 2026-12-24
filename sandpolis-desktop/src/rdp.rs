@@ -168,7 +168,11 @@ mod server {
             enable_credssp: false,
             credentials: Credentials::UsernamePassword {
                 username: config.username.clone().unwrap_or_default(),
-                password: config.password.clone().unwrap_or_default(),
+                password: config
+                    .password
+                    .as_ref()
+                    .map(|password| password.expose().clone())
+                    .unwrap_or_default(),
             },
             domain: config.domain.clone(),
             client_build: 0,

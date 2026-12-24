@@ -486,7 +486,7 @@ impl DeviceConfig {
             return true;
         }
         if let Some(c) = &self.ipmi
-            && (c.username.is_empty() || c.password.is_empty())
+            && (c.username.is_empty() || c.password.expose().is_empty())
         {
             return true;
         }
@@ -569,9 +569,12 @@ mod tests {
         d.add_detected(ProbeType::Smb);
         assert!(d.protocols().contains(&ProbeType::Smb));
         // Detecting the same protocol again doesn't clobber an existing config.
-        d.ssh.as_mut().unwrap().password = Some("secret".into());
+        d.ssh.as_mut().unwrap().password = Some(roniker::Secret::new("secret".into()));
         d.add_detected(ProbeType::Ssh);
-        assert_eq!(d.ssh.as_ref().unwrap().password.as_deref(), Some("secret"));
+        assert_eq!(
+            d.ssh.as_ref().unwrap().password,
+            Some(roniker::Secret::new("secret".into()))
+        );
     }
 
     #[test]
@@ -580,7 +583,7 @@ mod tests {
         d.add_detected(ProbeType::Ssh);
         assert!(d.needs_credentials());
 
-        d.ssh.as_mut().unwrap().password = Some("hunter2".into());
+        d.ssh.as_mut().unwrap().password = Some(roniker::Secret::new("hunter2".into()));
         assert!(!d.needs_credentials());
     }
 

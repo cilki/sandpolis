@@ -78,7 +78,8 @@ mod server {
             .and_then(|c| c.username.clone())
             .unwrap_or_default();
         let password = config
-            .and_then(|c| c.password.clone())
+            .and_then(|c| c.password.as_ref())
+            .map(|password| password.expose().clone())
             .unwrap_or_default();
 
         match config.and_then(|c| c.domain.as_deref()) {
@@ -583,7 +584,7 @@ mod server {
                 share: "media".into(),
                 port,
                 username: Some("probe".into()),
-                password: Some("password".into()),
+                password: Some(roniker::Secret::new("password".into())),
                 domain: Some("WORKGROUP".into()),
             };
 
