@@ -13,6 +13,8 @@ futures = { workspace = true }
 inventory = { workspace = true }
 ipmi-rs = { version = "0.6.0", optional = true }
 macaddr = { workspace = true }
+native_db = { workspace = true }
+native_model = { workspace = true }
 nfs3_client = { version = "0.10", optional = true, features = ["tokio"] }
 openh264 = { version = "0.9", optional = true }
 pnet = { version = "0.35", optional = true }
@@ -49,6 +51,7 @@ sandpolis-client = { path = "../sandpolis-client", version = "0.0.1", optional =
 ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
+chrono = { workspace = true }
 tempfile = { workspace = true }
 # SMB timestamps are `time` values; the unit tests build them directly.
 time = { workspace = true, features = ["macros"] }

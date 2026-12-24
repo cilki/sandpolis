@@ -3,16 +3,21 @@
 //! Each pass ARP-sweeps the configured (or auto-detected) local subnets to find
 //! live hosts, then TCP-connects to each host's candidate protocol ports to see
 //! what it speaks. Every host that answers on at least one port is registered as
-//! a credential-less [`DeviceConfig`] via [`crate::management::add_discovered`],
-//! so it persists and streams to clients exactly like a hand-registered device.
-//! An operator fills in credentials afterward by editing the device in the realm
-//! config.
+//! a credential-less [`DeviceConfig`](crate::config::DeviceConfig) via
+//! [`crate::management::add_discovered`], so it persists and streams to clients
+//! exactly like a hand-registered device. An operator fills in credentials
+//! afterward by editing the device in the realm config.
+//!
+//! Every server sweeps the network it is on. A local stratum server gets its
+//! settings from the global stratum server and leaves the registering to it (see
+//! [`crate::discovery`]).
 //!
 //! ARP needs raw sockets, so the service only works with `CAP_NET_RAW` (or
 //! root), and only reaches hosts on the server's own L2 segments.
 
 use crate::ProbeType;
-use crate::config::{DeviceConfig, ScanConfig};
+use crate::config::ScanConfig;
+use crate::discovery::{DiscoveredDevice, LocalDiscovery};
 use anyhow::Result;
 use futures::stream::StreamExt;
 use pnet::datalink::{self, Channel, DataLinkReceiver, DataLinkSender, NetworkInterface};
@@ -58,25 +63,82 @@ struct ScanTarget {
 
 /// Discovers reachable probe devices on the server's local network.
 pub struct ScanService {
-    config: ScanConfig,
-    /// Stamped onto each discovered device so persistence routes it to the right
-    /// realm. `None` when the server's own URL isn't known.
-    server: Option<ServerUrl>,
+    stratum: ScanStratum,
+}
+
+/// Where a sweep's settings come from and its results go, which is what the two
+/// strata differ in.
+enum ScanStratum {
+    /// Settings straight from the realm config, and devices straight into the
+    /// device list.
+    Global {
+        config: ScanConfig,
+        /// Stamped onto each discovered device so persistence routes it to the
+        /// right realm. `None` when the server's own URL isn't known.
+        server: Option<ServerUrl>,
+    },
+    /// Both by way of the global stratum server.
+    Local(LocalDiscovery),
 }
 
 impl ScanService {
+    /// The scanner of the global stratum server.
     pub fn new(config: ScanConfig, server: Option<ServerUrl>) -> Self {
-        Self { config, server }
+        Self {
+            stratum: ScanStratum::Global { config, server },
+        }
     }
 
-    /// The subnets to sweep this pass: the configured CIDRs, or every suitable
-    /// local interface subnet when none are configured.
-    fn resolve_targets(&self) -> Vec<ScanTarget> {
-        if self.config.networks.is_empty() {
-            auto_detect_targets()
-        } else {
-            configured_targets(&self.config.networks)
+    /// The scanner of a local stratum server.
+    pub fn local(discovery: LocalDiscovery) -> Self {
+        Self {
+            stratum: ScanStratum::Local(discovery),
         }
+    }
+
+    /// The settings as they are now, or `None` if there is no scanning to do.
+    fn config(&self) -> Option<ScanConfig> {
+        match &self.stratum {
+            ScanStratum::Global { config, .. } => Some(config.clone()),
+            ScanStratum::Local(discovery) => discovery.settings(),
+        }
+    }
+
+    /// Hand over what a sweep found, returning how many devices are new.
+    fn deliver(&self, devices: Vec<DiscoveredDevice>) -> Result<usize> {
+        let server = match &self.stratum {
+            ScanStratum::Global { server, .. } => server,
+            ScanStratum::Local(discovery) => return discovery.report(devices),
+        };
+        let Some(gateway) = crate::gateway() else {
+            warn!("Ignoring discovered devices before this server's id is known");
+            return Ok(0);
+        };
+
+        let added = crate::management::add_discovered(
+            gateway,
+            devices
+                .iter()
+                .map(|device| device.to_config(server.clone()))
+                .collect(),
+        );
+        if added > 0 {
+            notification::notify(
+                Notification::warn("Probe", format!("Discovered {added} new device(s)"))
+                    .body("Fill in credentials by editing the devices in the realm config"),
+            );
+        }
+        Ok(added)
+    }
+}
+
+/// The subnets to sweep: the configured CIDRs, or every suitable local interface
+/// subnet when none are configured.
+fn resolve_targets(config: &ScanConfig) -> Vec<ScanTarget> {
+    if config.networks.is_empty() {
+        auto_detect_targets()
+    } else {
+        configured_targets(&config.networks)
     }
 }
 
@@ -94,13 +156,19 @@ impl Service for ScanService {
     }
 
     fn schedule(&self) -> ServiceSchedule {
-        ServiceSchedule::every(Duration::from_secs(self.config.interval.max(60)))
+        let interval = self.config().unwrap_or_default().interval;
+        ServiceSchedule::every(Duration::from_secs(interval.max(60)))
     }
 
     async fn run(&self, cancel: CancellationToken) -> Result<ServiceReport> {
         let mut report = ServiceReport::default();
 
-        let targets = self.resolve_targets();
+        let Some(config) = self.config() else {
+            debug!("Probe scan: switched off in the realm config");
+            return Ok(report);
+        };
+
+        let targets = resolve_targets(&config);
         if targets.is_empty() {
             debug!("Probe scan: no target networks to sweep");
             return Ok(report);
@@ -111,47 +179,47 @@ impl Service for ScanService {
         // ARP uses raw sockets and pnet's send/receive block, so the sweep runs
         // off the async executor.
         let sweep_cancel = cancel.clone();
-        let arp_timeout = Duration::from_millis(self.config.arp_timeout_ms.max(1));
+        let arp_timeout = Duration::from_millis(config.arp_timeout_ms.max(1));
         let live =
             tokio::task::spawn_blocking(move || arp_sweep(&targets, arp_timeout, &local_ips, &sweep_cancel))
                 .await??;
 
         report.scanned = live.len() as u64;
-        if live.is_empty() || cancel.is_cancelled() {
+        if cancel.is_cancelled() {
             return Ok(report);
         }
 
         let ports = scan_ports();
-        let connect_timeout = Duration::from_millis(self.config.connect_timeout_ms.max(1));
-        let detected = port_scan(&live, &ports, connect_timeout, self.config.concurrency.max(1), &cancel).await;
-
-        let new_devices: Vec<DeviceConfig> = detected
-            .into_iter()
-            .filter(|(_, protocols)| !protocols.is_empty())
-            .map(|(ip, protocols)| {
-                let mut device = DeviceConfig {
-                    ip: IpAddr::V4(ip),
-                    server: self.server.clone(),
-                    ..Default::default()
-                };
-                for protocol in protocols {
-                    device.add_detected(protocol);
-                }
-                device
-            })
-            .collect();
-
-        let added = crate::management::add_discovered(new_devices);
-        report.updated = added as u64;
-        if added > 0 {
-            notification::notify(
-                Notification::warn("Probe", format!("Discovered {added} new device(s)"))
-                    .body("Fill in credentials by editing the devices in the realm config"),
-            );
+        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
+        let detected =
+            port_scan(&live, &ports, connect_timeout, config.concurrency.max(1), &cancel).await;
+        // A sweep cut short found less than there is.
+        if cancel.is_cancelled() {
+            return Ok(report);
         }
 
+        report.updated = self.deliver(discovered(detected))? as u64;
         Ok(report)
     }
+}
+
+/// The hosts that spoke at least one protocol, in a stable order so that two
+/// sweeps finding the same thing report the same thing.
+fn discovered(detected: HashMap<Ipv4Addr, Vec<ProbeType>>) -> Vec<DiscoveredDevice> {
+    let mut devices: Vec<DiscoveredDevice> = detected
+        .into_iter()
+        .filter(|(_, protocols)| !protocols.is_empty())
+        .map(|(ip, found)| DiscoveredDevice {
+            ip: IpAddr::V4(ip),
+            protocols: ProbeType::all()
+                .iter()
+                .copied()
+                .filter(|protocol| found.contains(protocol))
+                .collect(),
+        })
+        .collect();
+    devices.sort_by_key(|device| device.ip);
+    devices
 }
 
 /// The distinct ports to probe, each mapped to the protocol it implies. Ports
@@ -547,6 +615,23 @@ mod tests {
         assert!(ports.contains(&(80, ProbeType::Http)));
         assert!(!ports.iter().any(|(_, t)| *t == ProbeType::Onvif));
         assert!(ports.contains(&(22, ProbeType::Ssh)));
+    }
+
+    /// Ports answer in any order, and a local stratum server's report is only
+    /// rewritten, and replicated, when it changes.
+    #[test]
+    fn sweeps_finding_the_same_report_the_same() {
+        let (a, b) = (Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 10));
+        let first = discovered(HashMap::from([
+            (b, vec![ProbeType::Http, ProbeType::Ssh]),
+            (a, vec![ProbeType::Vnc]),
+        ]));
+        let second = discovered(HashMap::from([
+            (a, vec![ProbeType::Vnc]),
+            (b, vec![ProbeType::Ssh, ProbeType::Http]),
+        ]));
+        assert_eq!(first, second);
+        assert_eq!(first[0].ip, IpAddr::V4(a));
     }
 
     #[test]

@@ -241,7 +241,7 @@ impl Supervisor {
     async fn supervise(self: Arc<Self>, cancel: CancellationToken) {
         match self.service.schedule() {
             ServiceSchedule::Periodic {
-                interval,
+                mut interval,
                 run_at_startup,
             } => {
                 if !run_at_startup {
@@ -272,6 +272,25 @@ impl Supervisor {
                         biased;
                         _ = cancel.cancelled() => break,
                         _ = self.pass(&cancel) => {}
+                    }
+
+                    // The settings behind a schedule can change while the
+                    // service runs.
+                    let schedule = self.service.schedule();
+                    if let ServiceSchedule::Periodic { interval: next, .. } = schedule
+                        && next != interval
+                    {
+                        interval = next;
+                        ticker = tokio::time::interval_at(
+                            tokio::time::Instant::now() + interval,
+                            interval,
+                        );
+                        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+                        info!(service = %self.key, schedule = %schedule.describe(), "Schedule changed");
+                        if let Err(e) = self.update(|row, _| row.schedule = schedule.describe()) {
+                            debug!(service = %self.key, error = %e, "Failed to record the schedule");
+                        }
                     }
                 }
             }
@@ -636,6 +655,59 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(passes.load(Ordering::SeqCst) > after);
         assert!(row(&realm, instance, key)?.enabled);
+        Ok(())
+    }
+
+    /// A service whose schedule changes under it moves to the new one after its
+    /// next pass, and says so in its row.
+    #[tokio::test]
+    async fn a_changed_schedule_takes_effect() -> Result<()> {
+        struct Adjustable {
+            passes: Arc<AtomicU64>,
+            millis: Arc<AtomicU64>,
+        }
+
+        impl Service for Adjustable {
+            fn name(&self) -> &'static str {
+                "adjustable"
+            }
+            fn layer(&self) -> LayerName {
+                LayerName::from("Test")
+            }
+            fn description(&self) -> &'static str {
+                "Runs as often as it is told"
+            }
+            fn schedule(&self) -> ServiceSchedule {
+                ServiceSchedule::every(Duration::from_millis(self.millis.load(Ordering::SeqCst)))
+            }
+            async fn run(&self, _: CancellationToken) -> Result<ServiceReport> {
+                self.passes.fetch_add(1, Ordering::SeqCst);
+                Ok(ServiceReport::default())
+            }
+        }
+
+        let realm = realm()?;
+        let instance = InstanceId::from(ServerId::random());
+        let passes = Arc::new(AtomicU64::new(0));
+        let millis = Arc::new(AtomicU64::new(3_600_000));
+
+        let mut runner = ServiceRunner::new(realm.clone(), instance);
+        runner.register(Adjustable {
+            passes: passes.clone(),
+            millis: millis.clone(),
+        });
+        let handle = runner.start()?;
+        let key = "Test/adjustable";
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(passes.load(Ordering::SeqCst), 1);
+        let hourly = row(&realm, instance, key)?.schedule;
+
+        millis.store(20, Ordering::SeqCst);
+        handle.run_now(key)?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(passes.load(Ordering::SeqCst) > 2);
+        assert_ne!(row(&realm, instance, key)?.schedule, hourly);
         Ok(())
     }
 }

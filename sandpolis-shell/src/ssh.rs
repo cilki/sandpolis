@@ -81,15 +81,12 @@ mod server {
                     rows,
                     cols,
                 } => {
-                    let Some(device) = sandpolis_probe::REGISTERED_DEVICES
-                        .read()
-                        .ok()
-                        .and_then(|devices| {
-                            devices.iter().find(|d| d.id.body() == device_id).cloned()
-                        })
-                    else {
-                        report(&sender, format!("device {device_id} is not registered")).await;
-                        return Ok(());
+                    let device = match sandpolis_probe::registered_device(device_id) {
+                        Ok(device) => device,
+                        Err(e) => {
+                            report(&sender, e.to_string()).await;
+                            return Ok(());
+                        }
                     };
                     let Some(config) = device.device.ssh.clone() else {
                         report(&sender, "device has no SSH configuration".into()).await;

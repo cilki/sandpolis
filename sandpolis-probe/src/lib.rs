@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 pub mod config;
+pub mod discovery;
 pub mod docker;
 pub mod filesystem;
 pub mod http;
@@ -54,8 +55,8 @@ pub static REGISTERED_DEVICES: LazyLock<Arc<RwLock<Vec<RegisteredDevice>>>> =
 static DEVICE_PERSIST: ConfigPersistHook<RegisteredDevice> = ConfigPersistHook::new("probe");
 
 /// This instance's own id, captured when [`ProbeManager`] is constructed. Probes are
-/// accessed only from servers, so the server's management responder stamps this as
-/// the gateway of every registered device.
+/// accessed only from servers, so this is the gateway of every registered device
+/// that isn't on a local stratum server's network.
 static GATEWAY: OnceLock<InstanceId> = OnceLock::new();
 
 /// The gateway instance for devices registered on this instance (the server's own
@@ -78,9 +79,13 @@ pub fn set_device_persist(
 /// Ids are minted when the server loads its realm config, so one copied out of
 /// `probe list` before a restart no longer names anything; the error says so in
 /// the same `probe-<base32>` form the user typed.
+///
+/// A device on another server's network is refused. Its address means nothing
+/// here, or worse, belongs to some other host on this server's own network,
+/// which would then be sent the device's credentials.
 #[cfg(feature = "server")]
-pub(crate) fn registered_device(body: u64) -> anyhow::Result<RegisteredDevice> {
-    REGISTERED_DEVICES
+pub fn registered_device(body: u64) -> anyhow::Result<RegisteredDevice> {
+    let device = REGISTERED_DEVICES
         .read()
         .ok()
         .and_then(|devices| devices.iter().find(|d| d.id.body() == body).cloned())
@@ -90,7 +95,17 @@ pub(crate) fn registered_device(body: u64) -> anyhow::Result<RegisteredDevice> {
                  run `sandpolis probe list` for the current ones)",
                 ProbeId(body)
             )
-        })
+        })?;
+
+    match gateway() {
+        Some(own) if own != device.gateway => anyhow::bail!(
+            "device {} is on the network of {}, and using a device through a local \
+             stratum server isn't supported yet",
+            device.id,
+            device.gateway
+        ),
+        _ => Ok(device),
+    }
 }
 
 /// Persist the current device list if a hook is installed.
@@ -108,8 +123,10 @@ pub fn devices_to_config(devices: &[RegisteredDevice]) -> ProbeManagerConfig {
     }
 }
 
-/// Register the probe subsystem's server-side background services on `runner`.
-/// Currently just the discovery scanner, and only when it's enabled in config.
+/// Register the probe subsystem's server-side background services on `runner`,
+/// on the global stratum server. Currently just the discovery scanner, and only
+/// when it's enabled in config. A local stratum server learns whether it is from
+/// the global stratum server instead (see [`discovery::LocalDiscovery`]).
 ///
 /// `server` is stamped onto discovered devices so persistence routes them to the
 /// right realm; pass the server's own URL, or `None` for the single-realm case.

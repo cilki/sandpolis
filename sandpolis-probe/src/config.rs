@@ -14,21 +14,21 @@ pub struct ProbeManagerConfig {
     pub scan: ScanConfig,
 }
 
-/// Settings for probe "scanning mode": the global stratum server periodically
-/// sweeps the network for reachable devices and registers them without
-/// credentials, which an operator fills in later by editing the device in the
-/// realm config.
+/// Settings for probe "scanning mode": every server of the realm periodically
+/// sweeps the network it is on for reachable devices, which are registered
+/// without credentials. An operator fills those in later by editing the device in
+/// the realm config.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ScanConfig {
-    /// Whether the discovery service runs. Disable if you don't want the server
-    /// sending ARP + port scans.
+    /// Whether the discovery service runs. Disable if you don't want the
+    /// servers sending ARP + port scans.
     pub enabled: bool,
 
     /// IPv4 CIDR ranges to scan (e.g. `"10.0.0.0/24"`). When empty, the ranges
-    /// are auto-detected from the server's own network interfaces. ARP
+    /// are auto-detected from each server's own network interfaces. ARP
     /// discovery only reaches hosts on the same L2 segment, so these should be
-    /// the server's local subnets.
+    /// the local subnets of every server that is meant to find anything.
     pub networks: Vec<String>,
 
     /// Seconds between discovery passes.

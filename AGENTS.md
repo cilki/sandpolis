@@ -464,6 +464,16 @@ cd android && ./gradlew assembleDebug
     enable `maybe-async/is_sync` (cargo unifies it across the whole build and
     smb stops compiling) — that's why the ARP sweep in `scan.rs` is hand-rolled
     on `pnet` rather than using an ARP crate.
+- Every server sweeps its own network for devices (`scan.rs`). An LS gets the
+  realm's scan settings, and hands back what it finds, as replicated rows
+  (`discovery.rs`); the GS registers the devices with that LS as their gateway.
+  They are kept in the realm config under the LS's address, so an LS needs an
+  address (`--server-name`) of its own.
+  - Using a device through its LS isn't implemented: `registered_device` refuses
+    one whose gateway is another server, because its address may belong to some
+    other host on this server's network. It needs client streams addressed to the
+    gateway, the relay recognising its own instance id as the destination, and
+    the device (with its credentials) sent down to the LS.
 - A probe node's Probe tab just shows what protocols are supported - to
   interact with probes, you use a more specific tab like desktop, filesystem,
   etc.

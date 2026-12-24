@@ -71,14 +71,12 @@ mod server {
                         return Ok(());
                     }
 
-                    let Some(device) = sandpolis_probe::REGISTERED_DEVICES
-                        .read()
-                        .ok()
-                        .and_then(|devices| devices.iter().find(|d| d.id.body() == device_id).cloned())
-                    else {
-                        let result = Err(anyhow!("no device {device_id} is registered"));
-                        let _ = sender.send(last_response(result)).await;
-                        return Ok(());
+                    let device = match sandpolis_probe::registered_device(device_id) {
+                        Ok(device) => device,
+                        Err(e) => {
+                            let _ = sender.send(last_response(Err(e))).await;
+                            return Ok(());
+                        }
                     };
                     let Some(config) = device.device.vnc.clone() else {
                         let result = Err(anyhow!("device {device_id} has no VNC configuration"));

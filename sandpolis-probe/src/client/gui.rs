@@ -310,7 +310,7 @@ pub(crate) fn device_by_id(id: u64) -> Option<RegisteredDevice> {
 
 /// Ask the owning server to send a Wake-on-LAN magic packet. Probes are accessed
 /// only from servers, so the packet is sent server-side.
-fn send_wake(wol: &WolProbeConfig, server: Option<&ServerUrl>) {
+fn send_wake(wol: &WolProbeConfig, server: Option<&ServerUrl>, gateway: InstanceId) {
     let mac_address = match wol.mac_address.parse::<macaddr::MacAddr6>() {
         Ok(mac) => mac,
         Err(e) => {
@@ -327,10 +327,26 @@ fn send_wake(wol: &WolProbeConfig, server: Option<&ServerUrl>) {
         .and_then(sandpolis_client::sync::connection_for)
         .or_else(sandpolis_client::sync::connection);
     if let Some(conn) = conn {
+        if !is_gateway(&conn, gateway) {
+            warn!("Cannot send Wake-on-LAN packet: {OTHER_NETWORK}");
+            return;
+        }
         crate::wol::send_wake(conn, request);
     } else {
         warn!("No server connection; cannot send Wake-on-LAN packet");
     }
+}
+
+/// Why a device whose server this client isn't connected to can't be used.
+const OTHER_NETWORK: &str = "the device is on the network of a local stratum server, \
+    and using it through another server isn't supported yet";
+
+/// Whether the server at the other end of `conn` is the one that reaches the
+/// devices of `gateway`. Any other would look for the device's address on its own
+/// network. Requests that name a device are refused by the server; this is for the
+/// ones that only carry an address.
+fn is_gateway(conn: &InstanceConnection, gateway: InstanceId) -> bool {
+    conn.data.read().remote_instance == Some(gateway)
 }
 
 /// Get the SVG asset path for a probe type.
@@ -419,6 +435,8 @@ const PENDING_LAUNCH_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 struct PendingLaunch {
     /// The server that reaches this device; `None` uses the primary connection.
     server: Option<ServerUrl>,
+    /// That server's instance id.
+    gateway: InstanceId,
     requester: RtspSessionStreamRequester,
     events: UnboundedSender<RtspStreamEvent>,
     initial: RtspSessionStreamRequest,
@@ -741,10 +759,11 @@ fn build_tab_content(
         ProbeType::Wol => {
             if let Some(wol) = device.device.wol.clone() {
                 let server = device.device.server.clone();
+                let gateway = device.gateway;
                 content
                     .spawn(button(theme, "Wake"))
                     .observe(move |_: On<Activate>| {
-                        send_wake(&wol, server.as_ref());
+                        send_wake(&wol, server.as_ref(), gateway);
                     });
             }
         }
@@ -986,6 +1005,7 @@ fn start_rtsp_stream(device_id: u64, streams: &mut ProbeStreams) {
             stream_id: None,
             pending: Some(PendingLaunch {
                 server: device.device.server.clone(),
+                gateway: device.gateway,
                 requester,
                 events: events_tx,
                 initial,
@@ -1000,6 +1020,7 @@ fn start_rtsp_stream(device_id: u64, streams: &mut ProbeStreams) {
 /// Launch any deferred stream starts once the owning server's connection is up.
 fn launch_pending_streams(mut streams: ResMut<ProbeStreams>) {
     let mut timed_out = Vec::new();
+    let mut unreachable = Vec::new();
 
     for (device_id, session) in streams.streams.iter_mut() {
         if session.pending.is_none() {
@@ -1027,6 +1048,10 @@ fn launch_pending_streams(mut streams: ResMut<ProbeStreams>) {
             continue;
         };
         let launch = session.pending.take().unwrap();
+        if !is_gateway(&conn, launch.gateway) {
+            unreachable.push(*device_id);
+            continue;
+        }
         session.status = StreamStatus::Connecting;
         session.conn = Some(conn.clone());
         spawn_stream(
@@ -1036,6 +1061,16 @@ fn launch_pending_streams(mut streams: ResMut<ProbeStreams>) {
             launch.initial,
             launch.outbound_rx,
         );
+    }
+
+    for device_id in unreachable {
+        streams.streams.remove(&device_id);
+        streams
+            .last_status
+            .insert(device_id, StreamStatus::Failed(OTHER_NETWORK.into()));
+        // Nothing changes by trying again, which opening the panel would do.
+        streams.stopped.insert(device_id);
+        warn!("Cannot open RTSP stream for device {device_id}: {OTHER_NETWORK}");
     }
 
     for device_id in timed_out {

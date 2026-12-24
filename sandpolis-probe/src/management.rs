@@ -39,11 +39,12 @@ mod server {
     use super::*;
     use crate::REGISTERED_DEVICES;
     use anyhow::Result;
+    use sandpolis_instance::InstanceId;
     use sandpolis_instance::network::{
         RegisterResponders, ResponderRegistration, StreamRegistry, StreamResponder,
     };
     use sandpolis_macros::Stream;
-    use std::sync::LazyLock;
+    use std::sync::{LazyLock, RwLock};
     use tokio::sync::broadcast;
     use tokio::sync::mpsc::Sender;
 
@@ -64,21 +65,64 @@ mod server {
         let _ = DEVICE_BROADCAST.send(devices);
     }
 
-    /// Register devices found by the discovery scanner, skipping any address
-    /// that's already registered (whether hand-authored or previously
-    /// discovered). Returns how many were newly added. Persists and broadcasts
-    /// exactly like a manual [`Register`](DeviceMgmtRequest::Register).
-    pub fn add_discovered(discovered: Vec<DeviceConfig>) -> usize {
-        let Some(gateway) = crate::gateway() else {
-            tracing::warn!("Ignoring discovered devices before this server's id is known");
-            return 0;
-        };
+    /// The local stratum servers devices can be reached through, by the address
+    /// their devices carry in the realm config.
+    static LOCAL_GATEWAYS: RwLock<Vec<(ServerUrl, InstanceId)>> = RwLock::new(Vec::new());
 
+    /// The server that reaches a device registered under `server`: a local
+    /// stratum server if one goes by that address, else this one. `None` before
+    /// this server's own id is known.
+    fn gateway_of(server: &ServerUrl) -> Option<InstanceId> {
+        LOCAL_GATEWAYS
+            .read()
+            .unwrap()
+            .iter()
+            .find(|(url, _)| url == server)
+            .map(|(_, instance)| *instance)
+            .or_else(crate::gateway)
+    }
+
+    /// Record that `instance` is the local stratum server at `server`, which
+    /// makes it the gateway of every device registered under that address. A
+    /// realm config names servers by address only, so devices loaded from one
+    /// are this server's until this says otherwise.
+    pub fn set_gateway(server: ServerUrl, instance: InstanceId) {
+        let mut moved = false;
+        for registered in REGISTERED_DEVICES.write().unwrap().iter_mut() {
+            if registered.device.server.as_ref() == Some(&server) && registered.gateway != instance
+            {
+                registered.gateway = instance;
+                moved = true;
+            }
+        }
+
+        {
+            let mut gateways = LOCAL_GATEWAYS.write().unwrap();
+            gateways.retain(|(url, _)| *url != server);
+            gateways.push((server, instance));
+        }
+
+        // Gateways aren't persisted, so there is nothing to write.
+        if moved {
+            let _ = DEVICE_BROADCAST.send(snapshot());
+        }
+    }
+
+    /// Register devices discovered on the network of the server `gateway`,
+    /// skipping any address already registered there (whether hand-authored or
+    /// previously discovered). Two servers' networks may well use the same
+    /// addresses, so a device elsewhere with the same one is another device.
+    /// Returns how many were newly added. Persists and broadcasts exactly like a
+    /// manual [`Register`](DeviceMgmtRequest::Register).
+    pub fn add_discovered(gateway: InstanceId, discovered: Vec<DeviceConfig>) -> usize {
         let mut added = 0;
         {
             let mut devices = REGISTERED_DEVICES.write().unwrap();
             for device in discovered {
-                if devices.iter().any(|d| d.device.ip == device.ip) {
+                if devices
+                    .iter()
+                    .any(|d| d.gateway == gateway && d.device.ip == device.ip)
+                {
                     continue;
                 }
                 devices.push(RegisteredDevice {
@@ -138,10 +182,9 @@ mod server {
                 DeviceMgmtRequest::Register { server, mut device } => {
                     // Record which server this probe is associated with so the
                     // global-stratum config persists the ownership.
+                    let gateway = gateway_of(&server);
                     device.server = Some(server);
-                    // Probes are accessed only from servers, so the gateway is
-                    // always this server's own id.
-                    if let Some(gateway) = crate::gateway() {
+                    if let Some(gateway) = gateway {
                         REGISTERED_DEVICES.write().unwrap().push(RegisteredDevice {
                             id: crate::ProbeId::random(),
                             gateway,
@@ -176,6 +219,71 @@ mod server {
     }
 
     inventory::submit!(ResponderRegistration(&DeviceMgmtResponderRegistration));
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use sandpolis_instance::InstanceType;
+
+        /// The gateways of the registered devices with address `ip`, in the
+        /// order they were registered. The list is process-wide, so each test
+        /// uses addresses of its own.
+        fn gateways(ip: &str) -> Vec<InstanceId> {
+            let ip: std::net::IpAddr = ip.parse().unwrap();
+            snapshot()
+                .iter()
+                .filter(|d| d.device.ip == ip)
+                .map(|d| d.gateway)
+                .collect()
+        }
+
+        fn device(ip: &str, server: &str) -> DeviceConfig {
+            DeviceConfig {
+                ip: ip.parse().unwrap(),
+                server: Some(server.parse().unwrap()),
+                ..Default::default()
+            }
+        }
+
+        /// The same address on two servers' networks is two devices, and on one
+        /// server's network it is one however often it is found.
+        #[test]
+        fn an_address_is_registered_once_per_network() {
+            let site = "site-a.example.com:8768/default";
+            let (gs, ls) = (
+                InstanceId::random(InstanceType::Server),
+                InstanceId::random(InstanceType::Server),
+            );
+            let found = || vec![device("192.0.2.1", site)];
+
+            assert_eq!(add_discovered(gs, found()), 1);
+            assert_eq!(add_discovered(ls, found()), 1);
+            assert_eq!(add_discovered(ls, found()), 0);
+            assert_eq!(gateways("192.0.2.1"), [gs, ls]);
+        }
+
+        /// After a restart every device from the realm config starts out as
+        /// this server's. Learning who goes by its address puts it back, so the
+        /// next report of it isn't taken for a new device.
+        #[test]
+        fn a_device_finds_its_gateway_by_address() {
+            let (site, other) = (
+                "site-b.example.com:8768/default",
+                "gs-b.example.com:8768/default",
+            );
+            let (gs, ls) = (
+                InstanceId::random(InstanceType::Server),
+                InstanceId::random(InstanceType::Server),
+            );
+            add_discovered(gs, vec![device("192.0.2.2", site), device("192.0.2.3", other)]);
+
+            set_gateway(site.parse().unwrap(), ls);
+            assert_eq!(gateways("192.0.2.2"), [ls]);
+            assert_eq!(gateways("192.0.2.3"), [gs]);
+            assert_eq!(gateway_of(&site.parse().unwrap()), Some(ls));
+            assert_eq!(add_discovered(ls, vec![device("192.0.2.2", site)]), 0);
+        }
+    }
 }
 
 #[cfg(feature = "client")]
@@ -295,7 +403,7 @@ mod client {
 }
 
 #[cfg(feature = "server")]
-pub use server::add_discovered;
+pub use server::{add_discovered, set_gateway};
 
 #[cfg(feature = "client")]
 pub use client::{DeviceMgmtRequester, delete_device, list_once, register_device, subscribe};

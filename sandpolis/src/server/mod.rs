@@ -322,10 +322,11 @@ fn install_persist_callbacks(options: &RuntimeOptions, stratum: &crate::ServerSt
 /// Register the services a realm config switches on and off, and whose results
 /// belong to the estate rather than to one instance.
 ///
-/// Only the global stratum server runs them. A local stratum server reads no
-/// realm config, so it would run them on their defaults whatever the realm
-/// says, and it has nowhere to put what they find: favicons are estate-wide
-/// data it can't write, and discovered devices are kept in the realm config.
+/// Only the global stratum server runs them like this. A local stratum server
+/// reads no realm config, so it would run them on their defaults whatever the
+/// realm says, and it can't store what they find. Favicons are the same
+/// wherever they are fetched from, so it leaves those alone, but only it can
+/// discover the devices around it: see [`start_discovery`].
 #[allow(unused_variables)]
 fn register_realm_services(
     options: &RuntimeOptions,
@@ -360,6 +361,54 @@ fn register_realm_services(
         sandpolis_probe::register_server_services(&scan, server_url, services);
     }
 
+    Ok(())
+}
+
+/// Set up device discovery across the strata: the global stratum server hands
+/// out each realm's scan settings and registers what the local stratum servers
+/// find, and a local stratum server scans its own network accordingly.
+#[cfg(feature = "probe")]
+fn start_discovery(options: &RuntimeOptions, state: &InstanceState) -> Result<()> {
+    use sandpolis_probe::discovery::{LocalDiscovery, adopt_discoveries, publish_settings};
+
+    let address = default_realm_url(options)?;
+
+    if let Some(global) = state.server.stratum.global_url() {
+        let discovery = LocalDiscovery::new(
+            state.instance.realm().clone(),
+            state.instance.instance_id,
+            sandpolis_server::ServerUrl {
+                realm: global.realm.clone(),
+                ..address
+            },
+        )?;
+        tokio::spawn(async move {
+            if let Err(e) = discovery.run().await {
+                tracing::error!(error = %e, "Device discovery stopped");
+            }
+        });
+        return Ok(());
+    }
+
+    for realm in state.realms.iter() {
+        let config = options.realms.iter().find(|r| r.name == realm.name);
+
+        publish_settings(
+            &realm.database,
+            &config.map(|c| c.probe.scan.clone()).unwrap_or_default(),
+        )?;
+
+        // This server's own devices go by either of these, depending on
+        // whether they were discovered or written into the config.
+        let mut own = vec![sandpolis_server::ServerUrl {
+            realm: realm.name.clone(),
+            ..address.clone()
+        }];
+        if let Some(config) = config {
+            own.extend(config.server_url()?);
+        }
+        adopt_discoveries(&realm.database, realm.name.clone(), own)?;
+    }
     Ok(())
 }
 
@@ -455,6 +504,9 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     }
 
     services.start()?;
+
+    #[cfg(feature = "probe")]
+    start_discovery(&options, &state)?;
 
     // A local stratum server can't serve TLS until the global stratum server has
     // issued its certificate, so this blocks (with retries) before binding.
@@ -793,7 +845,8 @@ mod test_realm_services {
 
     /// Without a realm config these services are on by default, which is right
     /// for the global stratum server and wrong for a local one: it can't see a
-    /// config that turned them off.
+    /// config that turned them off. Its scanner waits for the realm's settings
+    /// instead of being registered here.
     #[tokio::test]
     async fn only_the_global_stratum_server_runs_them() -> Result<()> {
         assert_eq!(
