@@ -319,14 +319,57 @@ fn install_persist_callbacks(options: &RuntimeOptions, stratum: &crate::ServerSt
     }
 }
 
-pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
-    #[cfg(feature = "account")]
-    let account_config = options.merged_account_config();
+/// Register the services a realm config switches on and off, and whose results
+/// belong to the estate rather than to one instance.
+///
+/// Only the global stratum server runs them. A local stratum server reads no
+/// realm config, so it would run them on their defaults whatever the realm
+/// says, and it has nowhere to put what they find: favicons are estate-wide
+/// data it can't write, and discovered devices are kept in the realm config.
+#[allow(unused_variables)]
+fn register_realm_services(
+    options: &RuntimeOptions,
+    state: &InstanceState,
+    services: &mut sandpolis_instance::service::ServiceRunner,
+) -> Result<()> {
+    if !state.server.stratum.is_global() {
+        return Ok(());
+    }
 
+    // Scraping third-party data (favicons, etc) is server-only: agents have no
+    // reason to reach out on the estate's behalf, and every client doing it
+    // independently would just multiply the traffic.
+    #[cfg(feature = "account")]
+    state
+        .account
+        .register_services(&options.merged_account_config(), services)?;
+
+    // Probe "scanning mode": sweep the local network for devices and register
+    // them credential-less, unless the realm config disables it.
+    #[cfg(feature = "probe")]
+    {
+        let scan = options.merged_probe_config().scan;
+        // Stamp discovered devices with this server's URL so the persist hook
+        // routes them to the primary realm.
+        let server_url = default_realm_url(options).ok().map(|mut url| {
+            if let Some(realm) = options.realms.first() {
+                url.realm = realm.name.clone();
+            }
+            url
+        });
+        sandpolis_probe::register_server_services(&scan, server_url, services);
+    }
+
+    Ok(())
+}
+
+pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
     #[cfg(feature = "account")]
     // Before the services start, so the first favicon sweep sees every
     // configured domain.
-    state.account.seed_accounts(&account_config)?;
+    state
+        .account
+        .seed_accounts(&options.merged_account_config())?;
 
     // Every subsystem's server-side background work goes on one runner, which owns
     // the schedules and lets a client enable or disable individual services.
@@ -335,13 +378,7 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
         state.instance.instance_id,
     );
 
-    // Scraping third-party data (favicons, etc) is server-only: agents have no
-    // reason to reach out on the estate's behalf, and every client doing it
-    // independently would just multiply the traffic.
-    #[cfg(feature = "account")]
-    state
-        .account
-        .register_services(&account_config, &mut services)?;
+    register_realm_services(&options, &state, &mut services)?;
 
     // CVE matching runs where the agents' package data lives. Only the owner of
     // an instance's data writes findings for it, so a local stratum server
@@ -366,22 +403,6 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
             }),
             &mut services,
         )?;
-    }
-
-    // Probe "scanning mode": sweep the local network for devices and register
-    // them credential-less. Off unless the realm config enables it.
-    #[cfg(feature = "probe")]
-    {
-        let scan = options.merged_probe_config().scan;
-        // Stamp discovered devices with this server's URL so the persist hook
-        // routes them to the primary realm.
-        let server_url = default_realm_url(&options).ok().map(|mut url| {
-            if let Some(realm) = options.realms.first() {
-                url.realm = realm.name.clone();
-            }
-            url
-        });
-        sandpolis_probe::register_server_services(&scan, server_url, &mut services);
     }
 
     // Snapshot storage lives on the server's filesystem, next to the realm
@@ -736,6 +757,56 @@ mod test_probe_persist {
             assert_eq!(server.host, host);
             assert_eq!(server.realm.to_string(), realm);
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "account", feature = "probe"))]
+mod test_realm_services {
+    use super::*;
+    use sandpolis_instance::database::{DatabaseManager, ScopeTable, WriteAuthority};
+    use sandpolis_instance::realm::RealmManager;
+    use sandpolis_instance::service::ServiceRunner;
+    use sandpolis_server::ServerStratum;
+
+    /// The services [`register_realm_services`] picks for a server in `stratum`
+    /// that loaded no realm config. They're registered but never started.
+    async fn registered(stratum: ServerStratum) -> Result<Vec<String>> {
+        let mut options = RuntimeOptions::embedded();
+        options.instance_type = sandpolis_instance::InstanceType::Server;
+        options.database.storage = None;
+
+        let authority = if stratum.is_local() {
+            WriteAuthority::Scoped(std::sync::Arc::new(ScopeTable::default()))
+        } else {
+            WriteAuthority::Full
+        };
+        let database = DatabaseManager::new(options.database.clone(), &crate::MODELS, authority)?;
+        let realms = RealmManager::for_endpoint(Vec::new(), database.clone())?;
+        let state = InstanceState::new(&options, database, realms, stratum).await?;
+
+        let mut services =
+            ServiceRunner::new(state.instance.realm().clone(), state.instance.instance_id);
+        register_realm_services(&options, &state, &mut services)?;
+        Ok(services.keys())
+    }
+
+    /// Without a realm config these services are on by default, which is right
+    /// for the global stratum server and wrong for a local one: it can't see a
+    /// config that turned them off.
+    #[tokio::test]
+    async fn only_the_global_stratum_server_runs_them() -> Result<()> {
+        assert_eq!(
+            registered(ServerStratum::Global).await?,
+            ["Account/favicon", "Probe/scan"]
+        );
+
+        let global = "gs.example.com:8768/default".parse()?;
+        assert!(
+            registered(ServerStratum::Local { global })
+                .await?
+                .is_empty()
+        );
         Ok(())
     }
 }

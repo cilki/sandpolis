@@ -51,6 +51,14 @@ impl ServiceRunner {
         self
     }
 
+    /// The keys of every service registered so far, in registration order.
+    pub fn keys(&self) -> Vec<String> {
+        self.services
+            .iter()
+            .map(|service| service_key(&service.layer(), service.name()))
+            .collect()
+    }
+
     /// Reconcile every registered service against the database, then supervise
     /// the ones that are enabled.
     ///

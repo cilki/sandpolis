@@ -14,9 +14,10 @@ pub struct ProbeManagerConfig {
     pub scan: ScanConfig,
 }
 
-/// Settings for probe "scanning mode": the server periodically sweeps the
-/// network for reachable devices and registers them without credentials, which
-/// an operator fills in later by editing the device in the realm config.
+/// Settings for probe "scanning mode": the global stratum server periodically
+/// sweeps the network for reachable devices and registers them without
+/// credentials, which an operator fills in later by editing the device in the
+/// realm config.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ScanConfig {
