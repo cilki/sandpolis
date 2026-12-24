@@ -220,6 +220,10 @@ mod server {
     /// entry so the next request reconnects.
     static CONNECTIONS: LazyLock<Connections> = LazyLock::new(Default::default);
 
+    /// How long a device gets to answer. Shorter than the client waits, so the
+    /// client hears which device went quiet instead of hearing nothing.
+    const DEVICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
     /// Mount `protocol` on `device_id`, reusing an existing connection if one is
     /// already open.
     pub async fn open(device_id: u64, protocol: ProbeType) -> Result<Arc<ProbeFs>> {
@@ -275,6 +279,35 @@ mod server {
     /// reconnects rather than reusing a broken mount.
     async fn evict(device_id: u64, protocol: ProbeType) {
         CONNECTIONS.lock().await.remove(&(device_id, protocol));
+    }
+
+    /// Run one operation, giving up on a device that doesn't answer. A device
+    /// that is off or behind a firewall drops our packets, and TCP alone takes
+    /// minutes to call that a failure.
+    async fn answer(request: ProbeFsRequest) -> ProbeFsResponse {
+        // Walks a whole tree, which can rightly take longer.
+        if matches!(
+            request.op,
+            ProbeFsOp::Remove {
+                recursive: true,
+                ..
+            }
+        ) {
+            return dispatch(request).await;
+        }
+
+        let (device_id, protocol) = (request.device_id, request.protocol);
+        match tokio::time::timeout(DEVICE_TIMEOUT, dispatch(request)).await {
+            Ok(response) => response,
+            Err(_) => {
+                evict(device_id, protocol).await;
+                ProbeFsResponse::Failed(format!(
+                    "the device didn't answer over {} within {} seconds",
+                    protocol.display_name(),
+                    DEVICE_TIMEOUT.as_secs()
+                ))
+            }
+        }
     }
 
     /// Run one operation, translating errors into [`ProbeFsResponse::Failed`].
@@ -347,7 +380,7 @@ mod server {
         type Out = ProbeFsResponse;
 
         async fn on_message(&self, request: Self::In, sender: Sender<Self::Out>) -> Result<()> {
-            let _ = sender.send(dispatch(request).await).await;
+            let _ = sender.send(answer(request).await).await;
             Ok(())
         }
     }
@@ -381,6 +414,7 @@ pub mod client {
     use sandpolis_instance::network::InstanceConnection;
     use sandpolis_macros::Stream;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, LazyLock, RwLock};
     use tokio::sync::mpsc::Sender;
 
@@ -424,7 +458,37 @@ pub mod client {
     pub struct ProbeFsStreamRequester {
         /// Which device's view to fold responses into. The response carries no
         /// device id, so the requester remembers what it asked about.
-        pub device_id: u64,
+        device_id: u64,
+        /// Whether this asks for the space totals. Every listing is chased by
+        /// one of these, so how it goes must not touch what the view says about
+        /// the listing.
+        statfs: bool,
+        /// Whether a response arrived.
+        answered: AtomicBool,
+    }
+
+    impl ProbeFsStreamRequester {
+        pub fn new(device_id: u64, op: &ProbeFsOp) -> Self {
+            Self {
+                device_id,
+                statfs: matches!(op, ProbeFsOp::Statfs),
+                answered: AtomicBool::new(false),
+            }
+        }
+    }
+
+    /// The requester is dropped with its stream, so without a response by then
+    /// there won't be one.
+    impl Drop for ProbeFsStreamRequester {
+        fn drop(&mut self) {
+            if self.statfs || self.answered.load(Ordering::Relaxed) {
+                return;
+            }
+            update(self.device_id, |view| {
+                view.busy = false;
+                view.error = Some(crate::client::UNANSWERED.into());
+            });
+        }
     }
 
     impl StreamRequester for ProbeFsStreamRequester {
@@ -433,6 +497,18 @@ pub mod client {
 
         async fn on_message(&self, response: Self::In, _: Sender<Self::Out>) -> Result<()> {
             let device_id = self.device_id;
+            self.answered.store(true, Ordering::Relaxed);
+            if self.statfs {
+                match response {
+                    ProbeFsResponse::Usage(usage) => {
+                        update(device_id, |view| view.usage = Some(usage));
+                    }
+                    response => {
+                        tracing::warn!(device_id, ?response, "Probe filesystem has no space totals");
+                    }
+                }
+                return Ok(());
+            }
             update(device_id, |view| {
                 view.busy = false;
                 match response {
@@ -445,10 +521,6 @@ pub mod client {
                         view.cwd = path;
                         view.entries = Some(entries);
                     }
-                    ProbeFsResponse::Usage(usage) => {
-                        view.error = None;
-                        view.usage = Some(usage);
-                    }
                     ProbeFsResponse::Failed(reason) => {
                         tracing::warn!(device_id, %reason, "Probe filesystem request failed");
                         view.error = Some(reason);
@@ -456,7 +528,8 @@ pub mod client {
                     // Reads and writes are driven by callers that want the bytes
                     // back directly rather than through the shared view; nothing
                     // to fold in here yet.
-                    ProbeFsResponse::Attr(_)
+                    ProbeFsResponse::Usage(_)
+                    | ProbeFsResponse::Attr(_)
                     | ProbeFsResponse::Data(_)
                     | ProbeFsResponse::Written(_)
                     | ProbeFsResponse::Done => {
@@ -477,11 +550,12 @@ pub mod client {
     /// One-shot, like [`send_wake`](crate::wol::send_wake): the stream lives just
     /// long enough to carry the answer back into [`PROBE_FS_VIEWS`].
     pub fn request(conn: Arc<InstanceConnection>, device_id: u64, protocol: ProbeType, op: ProbeFsOp) {
-        update(device_id, |view| {
-            view.busy = true;
-        });
+        let requester = ProbeFsStreamRequester::new(device_id, &op);
+        if !requester.statfs {
+            update(device_id, |view| view.busy = true);
+        }
         sandpolis_client::sync::spawn(async move {
-            let (id, tx) = conn.register_stream(ProbeFsStreamRequester { device_id });
+            let (id, tx) = conn.register_stream(requester);
             let payload = match serde_cbor::to_vec(&ProbeFsRequest {
                 device_id,
                 protocol,
@@ -490,7 +564,7 @@ pub mod client {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(error = %e, "Failed to encode probe filesystem request");
-                    update(device_id, |view| view.busy = false);
+                    conn.close_stream(id);
                     return;
                 }
             };
@@ -539,5 +613,58 @@ pub mod client {
             ProbeFsOp::List { path },
         );
         request(conn, device_id, protocol, ProbeFsOp::Statfs);
+    }
+}
+
+#[cfg(all(test, feature = "client"))]
+mod test_client {
+    use super::client::{ProbeFsStreamRequester, view};
+    use super::*;
+    use sandpolis_instance::network::StreamRequester;
+
+    async fn respond(requester: &ProbeFsStreamRequester, response: ProbeFsResponse) {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        requester.on_message(response, tx).await.unwrap();
+    }
+
+    fn list() -> ProbeFsOp {
+        ProbeFsOp::List { path: "/".into() }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_ends_unanswered_says_so() {
+        drop(ProbeFsStreamRequester::new(1, &list()));
+        let view = view(1).unwrap();
+        assert!(!view.busy);
+        assert!(view.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn an_answered_request_ends_quietly() {
+        let requester = ProbeFsStreamRequester::new(2, &list());
+        respond(
+            &requester,
+            ProbeFsResponse::Listing {
+                path: "/".into(),
+                entries: Vec::new(),
+            },
+        )
+        .await;
+        drop(requester);
+        let view = view(2).unwrap();
+        assert!(view.entries.is_some());
+        assert_eq!(view.error, None);
+    }
+
+    /// The two are sent together and answered in either order.
+    #[tokio::test]
+    async fn space_totals_leave_the_listing_error_alone() {
+        let listing = ProbeFsStreamRequester::new(3, &list());
+        let totals = ProbeFsStreamRequester::new(3, &ProbeFsOp::Statfs);
+        respond(&listing, ProbeFsResponse::Failed("denied".into())).await;
+        respond(&totals, ProbeFsResponse::Usage(FsUsage::default())).await;
+        let view = view(3).unwrap();
+        assert_eq!(view.error.as_deref(), Some("denied"));
+        assert!(view.usage.is_some());
     }
 }

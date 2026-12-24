@@ -428,7 +428,7 @@ pub mod client {
     use sandpolis_macros::Stream;
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, Mutex, RwLock};
-    use tokio::sync::mpsc::Sender;
+    use tokio::sync::mpsc::{Sender, WeakSender};
     use tracing::warn;
 
     /// What the client knows about each browsed agent's filesystem.
@@ -474,6 +474,28 @@ pub mod client {
     pub struct FsSessionStreamRequester {
         /// Which agent's view to fold responses into.
         instance: InstanceId,
+        /// The session's entry in [`SESSIONS`]. Weak, so that holding it doesn't
+        /// keep the session open.
+        outbound: WeakSender<FsSessionRequest>,
+    }
+
+    /// The requester is dropped with its stream. If the session is still in the
+    /// table by then, nobody here ended it: the agent is unreachable, or the
+    /// server refused the stream. Taking it out is what lets the next browse
+    /// open a new one.
+    impl Drop for FsSessionStreamRequester {
+        fn drop(&mut self) {
+            if remove_session(self.instance, &self.outbound) {
+                update(self.instance, |view| {
+                    view.busy = false;
+                    view.error = Some(
+                        "Stream closed: the agent is unreachable, or the logged-in user lacks \
+                         permission"
+                            .into(),
+                    );
+                });
+            }
+        }
     }
 
     impl StreamRequester for FsSessionStreamRequester {
@@ -490,10 +512,9 @@ pub mod client {
                         view.cwd = path;
                         view.entries = Some(entries);
                     }
-                    FsSessionResponse::Usage(usage) => {
-                        view.error = None;
-                        view.usage = Some(usage);
-                    }
+                    // Leaves the error alone: every listing is chased by one of
+                    // these, so clearing it would hide why the listing failed.
+                    FsSessionResponse::Usage(usage) => view.usage = Some(usage),
                     FsSessionResponse::Failed(reason) => {
                         warn!(%instance, %reason, "Filesystem session request failed");
                         view.error = Some(reason);
@@ -543,28 +564,38 @@ pub mod client {
         let (outbound, mut outbound_rx) = tokio::sync::mpsc::channel::<FsSessionRequest>(16);
         // Queued behind the initial List sent by open_stream_to below.
         let _ = outbound.try_send(FsSessionRequest::Statfs { path: path.clone() });
-        // A weak handle, so the task can recognize its own table entry without
-        // holding the channel open.
+        let requester = FsSessionStreamRequester {
+            instance,
+            outbound: outbound.downgrade(),
+        };
         let this_session = outbound.downgrade();
         sessions.insert(instance, outbound);
         drop(sessions);
 
         sandpolis_client::sync::spawn(async move {
-            let requester = FsSessionStreamRequester { instance };
             let initial = FsSessionRequest::List { path };
             let (id, msg_tx) = match conn.open_stream_to(instance, requester, initial).await {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(%instance, error = %e, "Failed to open filesystem session");
+                    remove_session(instance, &this_session);
                     update(instance, |view| {
                         view.busy = false;
                         view.error = Some(e.to_string());
                     });
-                    remove_session(instance, &this_session);
                     return;
                 }
             };
-            while let Some(request) = outbound_rx.recv().await {
+            loop {
+                // This task holds the connection, so nothing else would close
+                // the stream once the connection is gone.
+                let request = tokio::select! {
+                    _ = conn.cancel.cancelled() => break,
+                    request = outbound_rx.recv() => request,
+                };
+                let Some(request) = request else {
+                    break;
+                };
                 let payload = match serde_cbor::to_vec(&request) {
                     Ok(p) => p,
                     Err(_) => continue,
@@ -577,29 +608,27 @@ pub mod client {
                     break;
                 }
             }
+            // Drops the requester, which takes the session out of the table if
+            // `close` hasn't.
             conn.close_stream(id);
-            // Sending failed above, or `close` already removed us; either way
-            // the next browse must open fresh.
-            remove_session(instance, &this_session);
         });
         Ok(())
     }
 
     /// Remove `instance`'s table entry, but only if it still belongs to the
     /// session identified by `handle` — a newer session may have replaced it.
-    fn remove_session(
-        instance: InstanceId,
-        handle: &tokio::sync::mpsc::WeakSender<FsSessionRequest>,
-    ) {
+    /// Returns whether it did.
+    fn remove_session(instance: InstanceId, handle: &WeakSender<FsSessionRequest>) -> bool {
         if let Ok(mut sessions) = SESSIONS.lock()
             && let Some(current) = sessions.get(&instance)
             && handle
                 .upgrade()
-                .map(|mine| mine.same_channel(current))
-                .unwrap_or(false)
+                .is_some_and(|mine| mine.same_channel(current))
         {
             sessions.remove(&instance);
+            return true;
         }
+        false
     }
 
     /// End the session to `instance`, keeping its view for the next open.
@@ -608,5 +637,71 @@ pub mod client {
             sessions.remove(&instance);
         }
         update(instance, |view| view.busy = false);
+    }
+
+    #[cfg(test)]
+    mod test_client {
+        use super::*;
+        use sandpolis_instance::AgentId;
+
+        /// A session as `browse` leaves it in the table.
+        fn session(instance: InstanceId) -> FsSessionStreamRequester {
+            let (outbound, _) = tokio::sync::mpsc::channel(1);
+            let requester = FsSessionStreamRequester {
+                instance,
+                outbound: outbound.downgrade(),
+            };
+            SESSIONS.lock().unwrap().insert(instance, outbound);
+            update(instance, |view| view.busy = true);
+            requester
+        }
+
+        async fn respond(requester: &FsSessionStreamRequester, response: FsSessionResponse) {
+            let (tx, _rx) = tokio::sync::mpsc::channel(1);
+            requester.on_message(response, tx).await.unwrap();
+        }
+
+        /// Otherwise the panel says "Loading…" forever, and every later browse
+        /// goes to a stream nobody listens on.
+        #[test]
+        fn a_stream_that_ends_by_itself_ends_the_session() {
+            let instance = AgentId::random().into();
+            let requester = session(instance);
+            drop(requester);
+            assert!(!is_open(instance));
+            let view = view(instance).unwrap();
+            assert!(!view.busy);
+            assert!(view.error.is_some());
+        }
+
+        #[test]
+        fn closing_a_session_is_not_an_error() {
+            let instance = AgentId::random().into();
+            let requester = session(instance);
+            close(instance);
+            drop(requester);
+            assert_eq!(view(instance).unwrap().error, None);
+        }
+
+        #[test]
+        fn a_replaced_session_leaves_its_successor_alone() {
+            let instance = AgentId::random().into();
+            let old = session(instance);
+            let _new = session(instance);
+            drop(old);
+            assert!(is_open(instance));
+            assert_eq!(view(instance).unwrap().error, None);
+        }
+
+        #[tokio::test]
+        async fn space_totals_leave_the_listing_error_alone() {
+            let instance = AgentId::random().into();
+            let requester = session(instance);
+            respond(&requester, FsSessionResponse::Failed("denied".into())).await;
+            respond(&requester, FsSessionResponse::Usage(FsUsage::default())).await;
+            let view = view(instance).unwrap();
+            assert_eq!(view.error.as_deref(), Some("denied"));
+            assert!(view.usage.is_some());
+        }
     }
 }

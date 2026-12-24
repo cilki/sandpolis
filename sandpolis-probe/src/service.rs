@@ -242,6 +242,7 @@ pub mod client {
     use sandpolis_instance::network::stream::StreamMessage;
     use sandpolis_macros::Stream;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, LazyLock, RwLock};
     use tokio::sync::mpsc::Sender;
 
@@ -281,7 +282,24 @@ pub mod client {
     pub struct ProbeServiceStreamRequester {
         /// Which device's view to fold responses into. The response carries no
         /// device id, so the requester remembers what it asked about.
-        pub device_id: u64,
+        device_id: u64,
+        /// Whether a response arrived.
+        answered: AtomicBool,
+    }
+
+    /// The requester is dropped with its stream, so without a response by then
+    /// there won't be one. The service rows offer no actions while a request is
+    /// outstanding, so this has to end it.
+    impl Drop for ProbeServiceStreamRequester {
+        fn drop(&mut self) {
+            if self.answered.load(Ordering::Relaxed) {
+                return;
+            }
+            update(self.device_id, |view| {
+                view.busy = false;
+                view.error = Some(crate::client::UNANSWERED.into());
+            });
+        }
     }
 
     impl StreamRequester for ProbeServiceStreamRequester {
@@ -290,6 +308,7 @@ pub mod client {
 
         async fn on_message(&self, response: Self::In, _: Sender<Self::Out>) -> Result<()> {
             let device_id = self.device_id;
+            self.answered.store(true, Ordering::Relaxed);
             update(device_id, |view| {
                 view.busy = false;
                 match response {
@@ -330,7 +349,10 @@ pub mod client {
             view.busy = true;
         });
         sandpolis_client::sync::spawn(async move {
-            let (id, tx) = conn.register_stream(ProbeServiceStreamRequester { device_id });
+            let (id, tx) = conn.register_stream(ProbeServiceStreamRequester {
+                device_id,
+                answered: AtomicBool::new(false),
+            });
             let payload = match serde_cbor::to_vec(&ProbeServiceRequest {
                 device_id,
                 protocol,
@@ -339,7 +361,7 @@ pub mod client {
                 Ok(p) => p,
                 Err(e) => {
                     tracing::warn!(error = %e, "Failed to encode probe service request");
-                    update(device_id, |view| view.busy = false);
+                    conn.close_stream(id);
                     return;
                 }
             };
