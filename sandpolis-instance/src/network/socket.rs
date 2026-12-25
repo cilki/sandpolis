@@ -249,6 +249,7 @@ impl InstanceConnection {
             // under them.
             shared.cancel.cancel();
             shared.writers.lock().unwrap().clear();
+            shared.streams.close_relayed();
             shared
                 .connection
                 .close(wtransport::VarInt::from_u32(0), b"");
@@ -778,6 +779,36 @@ mod test {
 
         client.close_stream(id);
         until(|| echo.live() == 0).await;
+        Ok(())
+    }
+
+    /// The same goes for a requester whose whole connection ends, which closes
+    /// none of its streams one by one.
+    #[tokio::test]
+    async fn a_relayed_stream_ends_with_its_requesters_connection() -> Result<()> {
+        let harness = Harness::new()?;
+        let agent_id: InstanceId = AgentId::random().into();
+        let echo = Echo::default();
+
+        let (server_client, client) = harness.attach(ClientId::random().into(), &[], &[]).await?;
+        let (server_other, other) = harness.attach(ClientId::random().into(), &[], &[]).await?;
+        let (server_agent, _agent) = harness.attach(agent_id, &[], &[&echo]).await?;
+
+        let connections = vec![server_client, server_other, server_agent];
+        let relay = Arc::new(Relay::new(Arc::new(RwLock::new(connections.clone()))));
+        for connection in &connections {
+            connection.streams.set_relay(Arc::downgrade(&relay));
+        }
+
+        echo_stream(&client, Some(agent_id), "leaving").await?;
+        echo_stream(&other, Some(agent_id), "staying").await?;
+        assert_eq!(echo.live(), 2);
+
+        client.cancel.cancel();
+        until(|| echo.live() == 1).await;
+        // Another client's stream to the same agent is still answered.
+        echo_stream(&other, Some(agent_id), "still here").await?;
+        assert_eq!(echo.live(), 2);
         Ok(())
     }
 

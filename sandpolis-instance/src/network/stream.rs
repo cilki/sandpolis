@@ -557,6 +557,26 @@ impl StreamRegistry {
             next.streams.close(stream_id);
         }
     }
+
+    /// Close every stream this connection's peer opened through the relay, for
+    /// when the connection is over. The responders are on other connections, so
+    /// they would otherwise go on working for a requester that is gone.
+    pub fn close_relayed(&self) {
+        let Some(relay) = self.relay.read().unwrap().clone().and_then(|r| r.upgrade()) else {
+            return;
+        };
+        let relayed: Vec<StreamId> = relay
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, origin)| self.is_origin(origin))
+            .map(|(stream_id, _)| *stream_id)
+            .collect();
+        for stream_id in relayed {
+            self.close(stream_id);
+        }
+    }
 }
 
 /// Server-side stream router. Forwards messages between a client connection and a
