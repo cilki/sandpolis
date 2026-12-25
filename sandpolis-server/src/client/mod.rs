@@ -62,6 +62,16 @@ impl super::ServerManager {
             (data.address == *url && data.token.is_usable()).then(|| data.token.clone())
         })
     }
+
+    /// Who last logged in to a server, if anyone has. A server is saved with a
+    /// placeholder user before its first login, so what tells the two apart is
+    /// the token, expired or not.
+    pub fn saved_user(&self, url: &ServerUrl) -> Option<UserName> {
+        self.servers.iter().find_map(|server| {
+            let data = server.read();
+            (data.address == *url && !data.token.0.is_empty()).then(|| data.user.clone())
+        })
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +145,23 @@ mod test_login {
         assert!(connection.awaiting_login(), "the token has expired");
         *connection.token.write().unwrap() = Some(token(60));
         assert!(!connection.awaiting_login());
+        Ok(())
+    }
+
+    /// Attaching with a realm cert saves the server before anyone has logged in
+    /// to it, and the placeholder user that is saved with is nobody to suggest.
+    /// Whoever did log in still is once their token has expired.
+    #[tokio::test]
+    async fn only_a_user_who_logged_in_is_suggested() -> Result<()> {
+        let (server, connection) = client().await?;
+        let url = &connection.url;
+
+        server.update_server_token(url, UserName::default(), ClientAuthToken(String::new()))?;
+        assert_eq!(server.saved_user(url), None);
+
+        let alice: UserName = "alice".parse()?;
+        server.update_server_token(url, alice.clone(), token(-60))?;
+        assert_eq!(server.saved_user(url), Some(alice));
         Ok(())
     }
 

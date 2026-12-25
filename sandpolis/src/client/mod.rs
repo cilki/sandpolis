@@ -131,11 +131,7 @@ pub async fn ensure_authenticated(
             anyhow::bail!(auth_required(&connection.url, data));
         }
 
-        let saved_user = state.server.servers.iter().find_map(|server| {
-            let server = server.read();
-            (server.address == connection.url && !server.user.is_empty())
-                .then(|| server.user.clone())
-        });
+        let saved_user = state.server.saved_user(&connection.url);
 
         // The clone shares the connection's token slot, so a successful login
         // lands on the retained connection too.

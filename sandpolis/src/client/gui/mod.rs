@@ -42,8 +42,8 @@ use sandpolis_client::gui::listeners::{
 };
 use sandpolis_client::gui::login::{
     LoginOperation, check_saved_servers, focus_login_input, handle_login_phase1,
-    handle_login_phase2, manage_login, prompt_login_on_connect, rotate_login_logo,
-    spawn_login_logo, sync_login_inputs, update_login_error,
+    handle_login_phase2, manage_login, prompt_login_on_connect, raise_dialog_over_logo,
+    rotate_login_logo, spawn_login_logo, sync_login_inputs, update_login_error,
 };
 use sandpolis_client::gui::node::{NodeEntity, spawn_node};
 use sandpolis_client::gui::node_effects::update_offline_markers;
@@ -221,6 +221,7 @@ pub async fn main(options: RuntimeOptions, state: InstanceState) -> Result<()> {
             handle_login_phase1,
             handle_login_phase2,
             spawn_login_logo,
+            raise_dialog_over_logo,
             rotate_login_logo,
         ),
     )

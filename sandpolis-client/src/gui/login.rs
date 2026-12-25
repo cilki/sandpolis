@@ -300,12 +300,8 @@ pub fn prompt_login_on_connect(
     debug!(url = %connection.url, "Server requires login");
     login_state.server_address = connection.url.to_string();
 
-    // Pre-fill the username from the saved server entry, if any
-    for server in server_manager.servers.iter() {
-        let server = server.read();
-        if server.address == connection.url && !server.user.is_empty() {
-            login_state.username = server.user.to_string();
-        }
+    if let Some(user) = server_manager.saved_user(&connection.url) {
+        login_state.username = user.to_string();
     }
 
     login_state.phase = LoginPhase::Credentials {
@@ -337,23 +333,25 @@ pub fn check_saved_servers(
     };
 
     // Check if we have a saved server with this address
-    for server_resident in server_manager.servers.iter() {
-        let server = server_resident.read();
-        if server.address == server_url {
-            debug!(
-                address = %server_url,
-                "Found saved server, attempting auto-login"
-            );
+    if server_manager
+        .servers
+        .iter()
+        .any(|server| server.read().address == server_url)
+    {
+        debug!(
+            address = %server_url,
+            "Found saved server, attempting auto-login"
+        );
 
-            // TODO: We could skip to phase 2 with the saved credentials,
-            // or even attempt auto-login with the saved token.
-            // For now, we'll just fetch the banner and pre-fill the username.
-            login_state.username = server.user.to_string();
-
-            // Trigger connection to fetch banner
-            login_state.loading = true;
-            return;
+        // TODO: We could skip to phase 2 with the saved credentials,
+        // or even attempt auto-login with the saved token.
+        // For now, we'll just fetch the banner and pre-fill the username.
+        if let Some(user) = server_manager.saved_user(&server_url) {
+            login_state.username = user.to_string();
         }
+
+        // Trigger connection to fetch banner
+        login_state.loading = true;
     }
 }
 
@@ -465,7 +463,11 @@ fn spawn_login_modal(commands: &mut Commands, theme: &Theme, state: &LoginDialog
                                 theme.metrics.font_sm,
                             ));
                             p.spawn(muted(theme, "Username", theme.metrics.font_sm));
-                            p.spawn((LoginUserInput, text_input(theme)));
+                            p.spawn((LoginUserInput, text_input(theme)))
+                                .insert(EditableText {
+                                    allow_newlines: false,
+                                    ..EditableText::new(&state.username)
+                                });
                             p.spawn(muted(theme, "Password", theme.metrics.font_sm));
                             p.spawn((LoginPassInput, text_input(theme)));
                             if banner.mfa {
@@ -534,8 +536,9 @@ fn spawn_login_modal(commands: &mut Commands, theme: &Theme, state: &LoginDialog
         });
 }
 
-/// Focus the first field when a form is (re)built.
+/// Focus the first field still to be filled in when a form is (re)built.
 pub fn focus_login_input(
+    state: Res<LoginDialogState>,
     server: Query<Entity, Added<LoginServerInput>>,
     user: Query<Entity, Added<LoginUserInput>>,
     pass: Query<Entity, Added<LoginPassInput>>,
@@ -544,7 +547,9 @@ pub fn focus_login_input(
 ) {
     if let Ok(entity) = server.single() {
         focus.set(entity, FocusCause::Navigated);
-    } else if let Ok(entity) = user.single() {
+    } else if let Ok(entity) = user.single()
+        && state.username.is_empty()
+    {
         focus.set(entity, FocusCause::Navigated);
     } else if let Ok(entity) = pass.single() {
         focus.set(entity, FocusCause::Navigated);
@@ -626,6 +631,9 @@ fn on_login_primary(_activate: On<Activate>, mut state: ResMut<LoginDialogState>
 
 fn on_login_back(_activate: On<Activate>, mut state: ResMut<LoginDialogState>) {
     state.phase = LoginPhase::ServerAddress;
+    // Left in place, a saved server's address would take `check_saved_servers`
+    // straight back to the form the user is leaving.
+    state.server_address.clear();
     state.username.clear();
     state.password.clear();
     state.password_confirm.clear();
@@ -705,7 +713,8 @@ pub fn spawn_login_logo(
                     Camera {
                         order: 1, // Render after the main 2D camera
                         // Don't clear: overlay the logo on the world rather
-                        // than erasing it (the dialog renders separately).
+                        // than erasing it. `raise_dialog_over_logo` keeps the
+                        // dialog on top of both.
                         clear_color: bevy::camera::ClearColorConfig::None,
                         ..default()
                     },
@@ -729,6 +738,31 @@ pub fn spawn_login_logo(
         }
         for entity in camera_query.iter() {
             commands.entity(entity).despawn();
+        }
+    }
+}
+
+/// Draw the dialogs that have the logo behind them with the logo's camera.
+///
+/// A UI root is drawn by the world view's camera unless told otherwise, and the
+/// logo's camera renders after that one, so the logo would cover the form.
+pub fn raise_dialog_over_logo(
+    mut commands: Commands,
+    dialogs: Query<
+        Entity,
+        (
+            Or<(
+                With<LoginRoot>,
+                With<crate::gui::realm_select::RealmSelectRoot>,
+            )>,
+            Without<UiTargetCamera>,
+        ),
+    >,
+    camera: Query<Entity, (With<Camera>, With<LoginLogoCamera>)>,
+) {
+    if let Ok(camera) = camera.single() {
+        for dialog in &dialogs {
+            commands.entity(dialog).insert(UiTargetCamera(camera));
         }
     }
 }

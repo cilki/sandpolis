@@ -97,8 +97,10 @@ pub struct LoginPromptWidget {
 }
 
 impl LoginPromptWidget {
-    /// `username` pre-fills the form, typically from the saved server entry.
+    /// `username` pre-fills the form, typically from the saved server entry,
+    /// which leaves the password as the first thing to type.
     pub fn new(connection: ServerConnection, username: Option<UserName>) -> Self {
+        let focused = usize::from(username.is_some());
         Self {
             connection,
             state: Arc::new(Mutex::new(PromptState {
@@ -107,7 +109,7 @@ impl LoginPromptWidget {
                 password: String::new(),
                 confirm: String::new(),
                 totp: String::new(),
-                focused: 0,
+                focused,
                 error: None,
                 busy: false,
                 pending: None,
