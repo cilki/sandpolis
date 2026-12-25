@@ -154,7 +154,7 @@ client = [
   "dep:serde_json",
   "sandpolis-client/client",
 ]
-server = []
+server = ["sandpolis-probe?/server"]
 # VNC probes: the desktop subsystem can stream a device registered with the probe
 # subsystem instead of an agent. The codec deps are shared with the agent/client
 # encoders, and are listed again so a `server,probe` build (which has no capture

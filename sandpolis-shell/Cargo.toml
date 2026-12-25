@@ -43,7 +43,7 @@ pty-process = { workspace = true, optional = true }
 
 [features]
 agent = ["dep:futures", "dep:sandpolis-agent", "dep:pty-process", "dep:tokio-util"]
-server = []
+server = ["sandpolis-probe?/server"]
 probe = ["dep:sandpolis-probe", "dep:russh", "dep:tokio-util"]
 client = [
   "dep:alacritty_terminal",
