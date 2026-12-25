@@ -99,7 +99,9 @@ The distinction decides five things:
   newer one) and instance-local bookkeeping (see `RealmDatabase::local_write`).
 - **Routing.** Streams cross strata. A client addresses an agent by `InstanceId`
   and never learns the topology: an LS advertises its attached instances to the
-  GS, and points its own default route at the GS for everything else.
+  GS, and points its own default route at the GS for everything else. A server
+  can be addressed the same way, which is how a client uses a probe device on
+  an LS's network.
 
 ```sh
 # The global stratum server. It serves every realm config in its data
@@ -469,11 +471,13 @@ cd android && ./gradlew assembleDebug
   (`discovery.rs`); the GS registers the devices with that LS as their gateway.
   They are kept in the realm config under the LS's address, so an LS needs an
   address (`--server-name`) of its own.
-  - Using a device through its LS isn't implemented: `registered_device` refuses
-    one whose gateway is another server, because its address may belong to some
-    other host on this server's network. It needs client streams addressed to the
-    gateway, the relay recognising its own instance id as the destination, and
-    the device (with its credentials) sent down to the LS.
+- A device is only ever contacted by its gateway, since its address may belong to
+  some other host on another server's network. Clients address every stream about
+  a device to `RegisteredDevice::gateway` (`StreamMessage::to`), and
+  `registered_device` refuses one that arrives anywhere else. The GS sends each LS
+  its devices, credentials included, over the management stream
+  (`follow_gateway_devices`); the LS keeps them in memory only. Paths in a
+  device's config (an SSH key, Docker's TLS files) are read on the gateway.
 - A probe node's Probe tab just shows what protocols are supported - to
   interact with probes, you use a more specific tab like desktop, filesystem,
   etc.

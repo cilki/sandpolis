@@ -135,6 +135,14 @@ mod server {
         Ok(engine)
     }
 
+    /// Drop the engines of devices `registered` no longer knows.
+    pub(crate) async fn retain(registered: impl Fn(u64) -> bool) {
+        DOCKER_CONNECTIONS
+            .lock()
+            .await
+            .retain(|id, _| registered(*id));
+    }
+
     async fn dispatch_docker(device_id: u64, op: ProbeServiceOp) -> Result<ProbeServiceResponse> {
         let engine = docker_engine(device_id).await?;
         match &op {
@@ -228,6 +236,8 @@ mod server {
 
 #[cfg(feature = "server")]
 pub use server::ProbeServiceStreamResponder;
+#[cfg(feature = "server")]
+pub(crate) use server::retain;
 
 /// Client-side access to the interface above.
 ///
@@ -237,6 +247,7 @@ pub use server::ProbeServiceStreamResponder;
 pub mod client {
     use super::*;
     use anyhow::Result;
+    use sandpolis_instance::InstanceId;
     use sandpolis_instance::network::InstanceConnection;
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_instance::network::stream::StreamMessage;
@@ -335,12 +346,13 @@ pub mod client {
     /// graceful VM shutdown is slow.
     const RESPONSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
 
-    /// Send one service operation to the server that reaches `device_id`.
+    /// Send one service operation to `gateway`, the server that reaches
+    /// `device_id`.
     ///
     /// One-shot, like [`crate::filesystem::client::request`]: the stream lives
     /// just long enough to carry the answer back into [`PROBE_SERVICE_VIEWS`].
     pub fn request(
-        conn: Arc<InstanceConnection>,
+        (conn, gateway): (Arc<InstanceConnection>, InstanceId),
         device_id: u64,
         protocol: ProbeType,
         op: ProbeServiceOp,
@@ -349,10 +361,11 @@ pub mod client {
             view.busy = true;
         });
         sandpolis_client::sync::spawn(async move {
-            let (id, tx) = conn.register_stream(ProbeServiceStreamRequester {
+            let requester = ProbeServiceStreamRequester {
                 device_id,
                 answered: AtomicBool::new(false),
-            });
+            };
+            let (id, tx) = conn.streams.register_to(requester, Some(gateway));
             let payload = match serde_cbor::to_vec(&ProbeServiceRequest {
                 device_id,
                 protocol,
@@ -365,18 +378,18 @@ pub mod client {
                     return;
                 }
             };
-            let _ = tx.send(StreamMessage::local(id, payload)).await;
+            let _ = tx.send(StreamMessage::to(id, payload, gateway)).await;
             tokio::time::sleep(RESPONSE_WINDOW).await;
             conn.close_stream(id);
         });
     }
 
-    /// The connection that reaches `device_id`.
+    /// How to reach `device_id`.
     pub use crate::filesystem::client::connection_for;
 
     fn send(device_id: u64, protocol: ProbeType, op: ProbeServiceOp) {
-        if let Some(conn) = connection_for(device_id) {
-            request(conn, device_id, protocol, op);
+        if let Some(route) = connection_for(device_id) {
+            request(route, device_id, protocol, op);
         } else {
             tracing::warn!(device_id, "No server connection; cannot reach services");
         }
@@ -422,22 +435,28 @@ pub mod client {
         }
     }
 
-    /// Send one operation and wait for its answer.
+    /// Send one operation to `gateway` and wait for its answer. Without a
+    /// gateway it goes to the server at the other end of `conn`.
     pub async fn request_once(
         conn: Arc<InstanceConnection>,
+        gateway: Option<InstanceId>,
         device_id: u64,
         protocol: ProbeType,
         op: ProbeServiceOp,
         timeout: std::time::Duration,
     ) -> Result<ProbeServiceResponse> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (id, stream_tx) = conn.register_stream(once::ProbeServiceStreamRequester { tx });
+        let (id, stream_tx) = conn
+            .streams
+            .register_to(once::ProbeServiceStreamRequester { tx }, gateway);
         let payload = serde_cbor::to_vec(&ProbeServiceRequest {
             device_id,
             protocol,
             op,
         })?;
-        stream_tx.send(StreamMessage::local(id, payload)).await?;
+        stream_tx
+            .send(StreamMessage::routed(id, payload, gateway))
+            .await?;
         let response = tokio::time::timeout(timeout, rx.recv()).await;
         conn.close_stream(id);
         response

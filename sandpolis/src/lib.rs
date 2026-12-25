@@ -317,6 +317,7 @@ impl InstanceState {
         }
 
         let network = sandpolis_instance::network::NetworkManager::new(database.clone()).await?;
+        network.relay.set_instance(instance.instance_id);
 
         let server = sandpolis_server::ServerManager::new(
             database.clone(),

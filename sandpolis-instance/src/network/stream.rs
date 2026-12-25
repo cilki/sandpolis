@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use tokio::sync::mpsc::Sender;
+use tokio::sync::watch;
 
 /// Connections may have multiple streams running concurrently, so this identifier
 /// allows each stream to remain separated.
@@ -599,7 +600,10 @@ pub struct Relay {
     /// Default route for targets that are neither directly connected nor
     /// advertised. Set on a local stratum server to point at its global stratum
     /// server; `None` on the global stratum server, which is the end of the line.
-    upstream: RwLock<Option<std::sync::Weak<super::InstanceConnection>>>,
+    upstream: watch::Sender<Option<std::sync::Weak<super::InstanceConnection>>>,
+
+    /// The server this relay runs on. A message addressed to it has arrived.
+    instance: OnceLock<InstanceId>,
 }
 
 impl Relay {
@@ -609,8 +613,16 @@ impl Relay {
             routes: Mutex::new(HashMap::new()),
             forward: Mutex::new(HashMap::new()),
             reachable: RwLock::new(HashMap::new()),
-            upstream: RwLock::new(None),
+            upstream: watch::Sender::new(None),
+            instance: OnceLock::new(),
         }
+    }
+
+    /// Tell the relay which instance it runs on, so that a stream addressed to
+    /// this server is handled here rather than looked for elsewhere. That is how
+    /// a client reaches a local stratum server through the global one.
+    pub fn set_instance(&self, instance: InstanceId) {
+        let _ = self.instance.set(instance);
     }
 
     /// Record which instances are reachable through `via`, replacing whatever
@@ -675,7 +687,13 @@ impl Relay {
     /// how it reaches instances attached to the GS or behind a sibling LS. The GS
     /// has no upstream, so an unresolvable target there is genuinely unknown.
     pub fn set_upstream(&self, upstream: std::sync::Weak<super::InstanceConnection>) {
-        *self.upstream.write().unwrap() = Some(upstream);
+        self.upstream.send_replace(Some(upstream));
+    }
+
+    /// The default route, and every one that replaces it as the upstream link is
+    /// re-established. For opening a stream on each new link.
+    pub fn upstream(&self) -> watch::Receiver<Option<std::sync::Weak<super::InstanceConnection>>> {
+        self.upstream.subscribe()
     }
 
     /// Pick the connection to forward a message for `target` through, skipping
@@ -717,8 +735,7 @@ impl Relay {
 
         // 3. Default route upstream (LS -> GS, which resolves it from there).
         self.upstream
-            .read()
-            .unwrap()
+            .borrow()
             .as_ref()
             .and_then(|entry| entry.upgrade())
             .filter(|c| !c.streams.is_origin(origin_tx))
@@ -729,6 +746,10 @@ impl Relay {
         // Client -> agent: an addressed message. Remember the origin so responses
         // can return, then forward to the target connection.
         if let Some(target) = message.dst {
+            if self.instance.get() == Some(&target) {
+                return Routed::Local;
+            }
+
             if message.hops >= MAX_HOPS {
                 tracing::warn!(
                     target = %target,
@@ -791,7 +812,8 @@ enum Routed {
     /// Addressed elsewhere, but there's no way to get it there: the target
     /// isn't reachable from here, or the message has been relayed too often.
     Undeliverable,
-    /// Not a relayed message; it's for this instance to handle.
+    /// It's for this instance to handle: not a relayed message, or one that has
+    /// reached its destination.
     Local,
 }
 
@@ -1267,6 +1289,71 @@ mod relay_tests {
             .await?
             .expect("response relayed back across both strata");
         assert_eq!(got, 42);
+
+        Ok(())
+    }
+
+    /// A client reaches a responder on a local stratum server through the global
+    /// one by addressing that server: the global stratum server relays the stream,
+    /// and the local one recognises itself instead of sending the message back up
+    /// its default route.
+    #[tokio::test]
+    async fn a_server_answers_streams_addressed_to_it() -> anyhow::Result<()> {
+        let db = test_db!(ConnectionData);
+        let realm = db.realm(RealmName::default())?;
+        let conns = realm.resident_vec::<ConnectionData>(())?;
+
+        let gs_id = InstanceId::from(ServerId::random());
+        let ls_id = InstanceId::from(ServerId::random());
+
+        let (client_out, client_out_rx) = mpsc::channel(32);
+        let (gs_to_client, gs_to_client_rx) = mpsc::channel(32);
+        let (gs_to_ls, gs_to_ls_rx) = mpsc::channel(32);
+        let (ls_to_gs, ls_to_gs_rx) = mpsc::channel(32);
+
+        let client_reg = Arc::new(StreamRegistry::new(client_out));
+        let gs_client_reg = Arc::new(StreamRegistry::new(gs_to_client));
+        let gs_ls_reg = Arc::new(StreamRegistry::new(gs_to_ls));
+        let ls_gs_reg = Arc::new(StreamRegistry::new(ls_to_gs));
+        ls_gs_reg.register_responder(RelayEchoResponder::default);
+
+        let gs_client_conn = conn(&conns, &gs_client_reg, InstanceId::from(ClientId::random()))?;
+        let gs_ls_conn = conn(&conns, &gs_ls_reg, ls_id)?;
+        let gs_relay = Arc::new(Relay::new(Arc::new(RwLock::new(vec![
+            gs_client_conn,
+            gs_ls_conn,
+        ]))));
+        gs_relay.set_instance(gs_id);
+        gs_client_reg.set_relay(Arc::downgrade(&gs_relay));
+        gs_ls_reg.set_relay(Arc::downgrade(&gs_relay));
+
+        let ls_upstream_conn = conn(&conns, &ls_gs_reg, gs_id)?;
+        let ls_relay = Arc::new(Relay::new(Arc::new(RwLock::new(vec![]))));
+        ls_relay.set_instance(ls_id);
+        ls_relay.set_upstream(Arc::downgrade(&ls_upstream_conn));
+        ls_gs_reg.set_relay(Arc::downgrade(&ls_relay));
+
+        pump(client_out_rx, gs_client_reg.clone());
+        pump(gs_to_client_rx, client_reg.clone());
+        pump(gs_to_ls_rx, ls_gs_reg.clone());
+        pump(ls_to_gs_rx, gs_ls_reg.clone());
+
+        let (result_tx, mut result_rx) = mpsc::channel(8);
+        let (id, tx) =
+            client_reg.register_to(RelayEchoRequester { result: result_tx }, Some(ls_id));
+        // The second message finds the stream already open.
+        for value in [21, 4] {
+            tx.send(StreamMessage::to(
+                id,
+                serde_cbor::to_vec(&RelayPing(value))?,
+                ls_id,
+            ))
+            .await?;
+            let got = timeout(Duration::from_secs(2), result_rx.recv())
+                .await?
+                .expect("answered by the local stratum server");
+            assert_eq!(got, value * 2);
+        }
 
         Ok(())
     }

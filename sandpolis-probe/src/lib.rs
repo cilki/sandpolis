@@ -80,9 +80,10 @@ pub fn set_device_persist(
 /// `probe list` before a restart no longer names anything; the error says so in
 /// the same `probe-<base32>` form the user typed.
 ///
-/// A device on another server's network is refused. Its address means nothing
-/// here, or worse, belongs to some other host on this server's own network,
-/// which would then be sent the device's credentials.
+/// A device on another server's network is refused: clients address requests to
+/// the device's gateway. Its address means nothing here, or worse, belongs to
+/// some other host on this server's own network, which would then be sent the
+/// device's credentials.
 #[cfg(feature = "server")]
 pub fn registered_device(body: u64) -> anyhow::Result<RegisteredDevice> {
     let device = REGISTERED_DEVICES
@@ -99,8 +100,8 @@ pub fn registered_device(body: u64) -> anyhow::Result<RegisteredDevice> {
 
     match gateway() {
         Some(own) if own != device.gateway => anyhow::bail!(
-            "device {} is on the network of {}, and using a device through a local \
-             stratum server isn't supported yet",
+            "device {} is on the network of {}, so requests for it have to be \
+             addressed to that server",
             device.id,
             device.gateway
         ),

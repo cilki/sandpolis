@@ -14,6 +14,10 @@
 //!
 //! Neither side waits on the other: an LS keeps sweeping on the settings it has
 //! while the GS is away, and the GS catches up once the link is back.
+//!
+//! [`DiscoveryData`] is also how the GS learns which LS goes by which address, so
+//! an LS writes it even if it never sweeps. The devices themselves go to the LS
+//! over the management stream (see [`crate::management`]).
 
 use crate::ProbeType;
 use crate::config::{DeviceConfig, ScanConfig};
@@ -36,7 +40,7 @@ inventory::submit! {
         |r| r.register::<ScanSettingsData>())
 }
 
-/// What one local stratum server's latest sweep found.
+/// What one local stratum server's latest sweep found, if it has done any.
 #[data(instance)]
 pub struct DiscoveryData {
     /// Where the server is reached. Devices are kept in the realm config under
@@ -141,30 +145,39 @@ mod server {
             received(&self.settings).filter(|scan| scan.enabled)
         }
 
-        /// Replace what the last sweep found, returning how many of `devices`
-        /// it hadn't.
-        pub(crate) fn report(&self, devices: Vec<DiscoveredDevice>) -> Result<usize> {
+        /// This server's report, saying where the server is reached now. Until
+        /// the first sweep it lists no devices.
+        pub(crate) fn announce(&self) -> Result<Resident<DiscoveryData>> {
             let reports: ResidentVec<DiscoveryData> = self.realm.resident_vec(())?;
-            let previous = reports
+            let existing = reports
                 .iter()
                 .find(|row| row.read()._instance_id == self.instance);
 
-            let Some(previous) = previous else {
-                let new = devices.len();
-                reports.push(DiscoveryData {
+            let Some(report) = existing else {
+                return reports.push(DiscoveryData {
                     server: self.server.clone(),
-                    devices,
+                    devices: Vec::new(),
                     _id: Default::default(),
                     _revision: Default::default(),
                     _creation: Default::default(),
                     _instance_id: self.instance,
-                })?;
-                return Ok(new);
+                });
             };
+            if report.read().server != self.server {
+                report.update(|row| {
+                    row.server = self.server.clone();
+                    Ok(())
+                })?;
+            }
+            Ok(report)
+        }
 
-            let known: HashSet<IpAddr> = previous.read().devices.iter().map(|d| d.ip).collect();
-            previous.update(|row| {
-                row.server = self.server.clone();
+        /// Replace what the last sweep found, returning how many of `devices`
+        /// it hadn't.
+        pub(crate) fn report(&self, devices: Vec<DiscoveredDevice>) -> Result<usize> {
+            let report = self.announce()?;
+            let known: HashSet<IpAddr> = report.read().devices.iter().map(|d| d.ip).collect();
+            report.update(|row| {
                 row.devices = devices.clone();
                 Ok(())
             })?;
@@ -178,6 +191,10 @@ mod server {
         /// enabled. From then on it follows the settings, and a pass sweeps
         /// nothing while they have it switched off.
         pub async fn run(self) -> Result<()> {
+            // The realm config may give this server devices whether or not it
+            // ever sweeps.
+            self.announce()?;
+
             let changed = Arc::new(Notify::new());
             {
                 let changed = changed.clone();
@@ -404,6 +421,28 @@ mod tests {
         };
         assert_eq!(report.devices, [web]);
         assert_eq!(report.server, url("ls"));
+        Ok(())
+    }
+
+    /// A server that never sweeps still says where it is reached, and starting
+    /// it under another address keeps what it found.
+    #[tokio::test]
+    async fn a_server_announces_its_address_without_sweeping() -> Result<()> {
+        let instance = InstanceId::random(InstanceType::Server);
+        let ls = local(instance)?;
+
+        let discovery = LocalDiscovery::new(ls.clone(), instance, url("ls"))?;
+        let report = discovery.announce()?.read().clone();
+        assert_eq!((report.server, report.devices), (url("ls"), vec![]));
+
+        let ssh = found("10.0.0.5", &[ProbeType::Ssh]);
+        discovery.report(vec![ssh.clone()])?;
+        let moved = LocalDiscovery::new(ls.clone(), instance, url("ls2"))?;
+        let report = moved.announce()?.read().clone();
+        assert_eq!((report.server, report.devices), (url("ls2"), vec![ssh]));
+
+        let reports: ResidentVec<DiscoveryData> = ls.resident_vec(())?;
+        assert_eq!(reports.len(), 1);
         Ok(())
     }
 

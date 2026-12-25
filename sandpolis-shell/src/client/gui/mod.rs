@@ -375,8 +375,9 @@ fn open_session_stream(
 ) -> SessionStart {
     #[cfg(feature = "probe")]
     if let Some(device) = ssh_probe_device(target) {
-        // Probes are reachable only from servers, so this routes to the server
-        // that owns the device, falling back to the primary.
+        // Probes are reachable only from the server that owns the device, so the
+        // stream is addressed to it. Without a connection of its own, the primary
+        // relays it.
         let Some(conn) = device
             .device
             .server
@@ -392,7 +393,7 @@ fn open_session_stream(
             rows: rows as u32,
             cols: cols as u32,
         };
-        spawn_ssh_stream(conn, requester, initial, outbound_rx);
+        spawn_ssh_stream(conn, device.gateway, requester, initial, outbound_rx);
         return SessionStart::Opened(output);
     }
 
@@ -421,18 +422,18 @@ fn open_session_stream(
 /// Open an SSH session to a probe device over `conn` and forward outbound
 /// requests over it until the channel closes.
 ///
-/// `conn` is the owning server's connection (not a relayed one to an agent),
-/// resolved by the caller; this translates the terminal's agent-shaped requests
+/// `gateway` is the server that owns the device; this translates the terminal's agent-shaped requests
 /// into the SSH wire type on the way out.
 #[cfg(feature = "probe")]
 fn spawn_ssh_stream(
     conn: std::sync::Arc<sandpolis_instance::network::InstanceConnection>,
+    gateway: sandpolis_instance::InstanceId,
     requester: crate::ssh::SshSessionStreamRequester,
     initial: crate::ssh::SshSessionStreamRequest,
     mut outbound_rx: Receiver<ShellSessionStreamRequest>,
 ) {
     sandpolis_client::sync::spawn(async move {
-        let (id, msg_tx) = match conn.open_stream(requester, initial).await {
+        let (id, msg_tx) = match conn.open_stream_to(gateway, requester, initial).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "Failed to open SSH session");
@@ -456,7 +457,8 @@ fn spawn_ssh_stream(
                 Ok(p) => p,
                 Err(_) => continue,
             };
-            if msg_tx.send(StreamMessage::local(id, payload)).await.is_err() {
+            let msg = StreamMessage::to(id, payload, gateway);
+            if msg_tx.send(msg).await.is_err() {
                 break;
             }
         }

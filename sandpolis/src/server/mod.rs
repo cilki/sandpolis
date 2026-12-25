@@ -366,7 +366,8 @@ fn register_realm_services(
 
 /// Set up device discovery across the strata: the global stratum server hands
 /// out each realm's scan settings and registers what the local stratum servers
-/// find, and a local stratum server scans its own network accordingly.
+/// find, and a local stratum server scans its own network accordingly. It also
+/// gets the devices it is the gateway of, so that clients can use them.
 #[cfg(feature = "probe")]
 fn start_discovery(options: &RuntimeOptions, state: &InstanceState) -> Result<()> {
     use sandpolis_probe::discovery::{LocalDiscovery, adopt_discoveries, publish_settings};
@@ -382,6 +383,10 @@ fn start_discovery(options: &RuntimeOptions, state: &InstanceState) -> Result<()
                 ..address
             },
         )?;
+        tokio::spawn(sandpolis_probe::management::follow_gateway_devices(
+            state.network.clone(),
+            state.instance.instance_id,
+        ));
         tokio::spawn(async move {
             if let Err(e) = discovery.run().await {
                 tracing::error!(error = %e, "Device discovery stopped");

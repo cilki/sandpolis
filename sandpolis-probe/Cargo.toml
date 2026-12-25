@@ -52,6 +52,7 @@ ratatui = { workspace = true, optional = true }
 
 [dev-dependencies]
 chrono = { workspace = true }
+serde_cbor = { workspace = true }
 tempfile = { workspace = true }
 # SMB timestamps are `time` values; the unit tests build them directly.
 time = { workspace = true, features = ["macros"] }

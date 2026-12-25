@@ -281,6 +281,14 @@ mod server {
         CONNECTIONS.lock().await.remove(&(device_id, protocol));
     }
 
+    /// Drop the connections to devices `registered` no longer knows.
+    pub(crate) async fn retain(registered: impl Fn(u64) -> bool) {
+        CONNECTIONS
+            .lock()
+            .await
+            .retain(|(id, _), _| registered(*id));
+    }
+
     /// Run one operation, giving up on a device that doesn't answer. A device
     /// that is off or behind a firewall drops our packets, and TCP alone takes
     /// minutes to call that a failure.
@@ -398,6 +406,8 @@ mod server {
 }
 
 #[cfg(feature = "server")]
+pub(crate) use server::retain;
+#[cfg(feature = "server")]
 pub use server::{ProbeFs, ProbeFsStreamResponder, enumerate, open};
 
 /// Client-side access to the interface above.
@@ -409,9 +419,10 @@ pub use server::{ProbeFs, ProbeFsStreamResponder, enumerate, open};
 pub mod client {
     use super::*;
     use anyhow::Result;
+    use sandpolis_instance::InstanceId;
+    use sandpolis_instance::network::InstanceConnection;
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_instance::network::stream::StreamMessage;
-    use sandpolis_instance::network::InstanceConnection;
     use sandpolis_macros::Stream;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -545,17 +556,23 @@ pub mod client {
     /// the stream is released.
     const RESPONSE_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
 
-    /// Send one filesystem operation to the server that reaches `device_id`.
+    /// Send one filesystem operation to `gateway`, the server that reaches
+    /// `device_id`.
     ///
     /// One-shot, like [`send_wake`](crate::wol::send_wake): the stream lives just
     /// long enough to carry the answer back into [`PROBE_FS_VIEWS`].
-    pub fn request(conn: Arc<InstanceConnection>, device_id: u64, protocol: ProbeType, op: ProbeFsOp) {
+    pub fn request(
+        (conn, gateway): (Arc<InstanceConnection>, InstanceId),
+        device_id: u64,
+        protocol: ProbeType,
+        op: ProbeFsOp,
+    ) {
         let requester = ProbeFsStreamRequester::new(device_id, &op);
         if !requester.statfs {
             update(device_id, |view| view.busy = true);
         }
         sandpolis_client::sync::spawn(async move {
-            let (id, tx) = conn.register_stream(requester);
+            let (id, tx) = conn.streams.register_to(requester, Some(gateway));
             let payload = match serde_cbor::to_vec(&ProbeFsRequest {
                 device_id,
                 protocol,
@@ -568,33 +585,35 @@ pub mod client {
                     return;
                 }
             };
-            let _ = tx.send(StreamMessage::local(id, payload)).await;
+            let _ = tx.send(StreamMessage::to(id, payload, gateway)).await;
             tokio::time::sleep(RESPONSE_WINDOW).await;
             conn.close_stream(id);
         });
     }
 
-    /// The connection that reaches `device_id`: the server that owns it, else the
-    /// primary.
-    pub fn connection_for(device_id: u64) -> Option<Arc<InstanceConnection>> {
+    /// How to reach `device_id`: the server to address requests to, and a
+    /// connection that gets them there. That's the one to the server itself if
+    /// there is one, else the primary, which relays them.
+    pub fn connection_for(device_id: u64) -> Option<(Arc<InstanceConnection>, InstanceId)> {
         let device = crate::REGISTERED_DEVICES
             .read()
             .ok()?
             .iter()
             .find(|d| d.id.body() == device_id)
             .cloned()?;
-        device
+        let conn = device
             .device
             .server
             .as_ref()
             .and_then(sandpolis_client::sync::connection_for)
-            .or_else(sandpolis_client::sync::connection)
+            .or_else(sandpolis_client::sync::connection)?;
+        Some((conn, device.gateway))
     }
 
     /// Ask for the device's exports/shares, if a connection is available.
     pub fn enumerate(device_id: u64, protocol: ProbeType) {
-        if let Some(conn) = connection_for(device_id) {
-            request(conn, device_id, protocol, ProbeFsOp::Enumerate);
+        if let Some(route) = connection_for(device_id) {
+            request(route, device_id, protocol, ProbeFsOp::Enumerate);
         } else {
             tracing::warn!(device_id, "No server connection; cannot enumerate shares");
         }
@@ -602,17 +621,17 @@ pub mod client {
 
     /// Ask for a directory listing plus the filesystem's space totals.
     pub fn browse(device_id: u64, protocol: ProbeType, path: PathBuf) {
-        let Some(conn) = connection_for(device_id) else {
+        let Some(route) = connection_for(device_id) else {
             tracing::warn!(device_id, "No server connection; cannot browse filesystem");
             return;
         };
         request(
-            conn.clone(),
+            route.clone(),
             device_id,
             protocol,
             ProbeFsOp::List { path },
         );
-        request(conn, device_id, protocol, ProbeFsOp::Statfs);
+        request(route, device_id, protocol, ProbeFsOp::Statfs);
     }
 }
 

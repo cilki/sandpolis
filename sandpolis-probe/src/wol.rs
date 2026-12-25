@@ -120,12 +120,13 @@ mod server {
     inventory::submit!(ResponderRegistration(&WolResponderRegistration));
 }
 
-/// Client side: asks the connected server to send the magic packet and logs the
+/// Client side: asks the device's gateway to send the magic packet and logs the
 /// outcome it reports back.
 #[cfg(feature = "client")]
 mod client {
     use super::*;
     use anyhow::Result;
+    use sandpolis_instance::InstanceId;
     use sandpolis_instance::network::InstanceConnection;
     use sandpolis_instance::network::StreamRequester;
     use sandpolis_instance::network::stream::StreamMessage;
@@ -154,17 +155,20 @@ mod client {
         }
     }
 
-    /// Ask the server to send a Wake-on-LAN magic packet.
-    pub fn send_wake(conn: Arc<InstanceConnection>, request: WolPacketRequest) {
+    /// Ask `gateway`, the server on the device's network, to send a Wake-on-LAN
+    /// magic packet.
+    pub fn send_wake(
+        conn: Arc<InstanceConnection>,
+        gateway: InstanceId,
+        request: WolPacketRequest,
+    ) {
         sandpolis_client::sync::spawn(async move {
-            let (id, tx) = conn.register_stream(WolStreamRequester);
+            let (id, tx) = conn.streams.register_to(WolStreamRequester, Some(gateway));
             let payload = match serde_cbor::to_vec(&request) {
                 Ok(p) => p,
                 Err(_) => return,
             };
-            let _ = tx
-                .send(StreamMessage::local(id, payload))
-                .await;
+            let _ = tx.send(StreamMessage::to(id, payload, gateway)).await;
             // Keep the stream registered long enough to receive and log the
             // server's response, then release it.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;

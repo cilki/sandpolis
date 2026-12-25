@@ -5,9 +5,15 @@
 //! streams the full list again whenever it changes. `Register`/`Delete` requests
 //! (sent on short-lived streams) mutate the server's [`REGISTERED_DEVICES`],
 //! persist them to the realm config, and broadcast the new list to all subscribers.
+//!
+//! The list is kept by the global stratum server. A local stratum server follows
+//! the part of it that is on its own network ([`follow_gateway_devices`]), which
+//! is what lets it answer the requests clients address to a device's gateway. The
+//! devices come with their credentials, so it holds them in memory only.
 
 use crate::RegisteredDevice;
 use crate::config::DeviceConfig;
+use sandpolis_instance::InstanceId;
 use sandpolis_server::ServerUrl;
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +22,9 @@ use serde::{Deserialize, Serialize};
 pub enum DeviceMgmtRequest {
     /// Begin receiving the device list (snapshot + updates).
     Subscribe,
+    /// Begin receiving the devices that `gateway` reaches (snapshot + updates).
+    /// Sent by a local stratum server for itself.
+    SubscribeGateway { gateway: InstanceId },
     /// Register a new device associated with the server at `server`.
     Register {
         server: ServerUrl,
@@ -39,12 +48,13 @@ mod server {
     use super::*;
     use crate::REGISTERED_DEVICES;
     use anyhow::Result;
-    use sandpolis_instance::InstanceId;
     use sandpolis_instance::network::{
-        RegisterResponders, ResponderRegistration, StreamRegistry, StreamResponder,
+        NetworkManager, RegisterResponders, ResponderRegistration, StreamRegistry, StreamRequester,
+        StreamResponder,
     };
     use sandpolis_macros::Stream;
-    use std::sync::{LazyLock, RwLock};
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, RwLock, Weak};
     use tokio::sync::broadcast;
     use tokio::sync::mpsc::Sender;
 
@@ -140,6 +150,92 @@ mod server {
         added
     }
 
+    /// Drop the connections kept open to devices that are no longer registered.
+    async fn release_unregistered() {
+        let registered: HashSet<u64> = snapshot().iter().map(|d| d.id.body()).collect();
+        crate::filesystem::retain(|id| registered.contains(&id)).await;
+        crate::service::retain(|id| registered.contains(&id)).await;
+    }
+
+    /// Send the device list to `sender`, now and whenever it changes, for as long
+    /// as somebody is listening. With a `gateway`, only the devices it reaches.
+    async fn follow(sender: Sender<DeviceMgmtResponse>, gateway: Option<InstanceId>) {
+        // Before the snapshot, so a change made in between isn't missed.
+        let mut changes = DEVICE_BROADCAST.subscribe();
+        let mut devices = snapshot();
+        loop {
+            devices.retain(|d| gateway.is_none_or(|gateway| d.gateway == gateway));
+            if sender
+                .send(DeviceMgmtResponse::List(devices))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            devices = match changes.recv().await {
+                Ok(devices) => devices,
+                // Dropped messages: resend the current snapshot.
+                Err(broadcast::error::RecvError::Lagged(_)) => snapshot(),
+                Err(broadcast::error::RecvError::Closed) => return,
+            };
+        }
+    }
+
+    /// A local stratum server's end of the management stream: what the global
+    /// stratum server sends is everything this server has to serve. (Named after
+    /// the stream, because the name is the wire tag.)
+    #[derive(Stream)]
+    struct DeviceMgmtRequester;
+
+    impl StreamRequester for DeviceMgmtRequester {
+        type In = DeviceMgmtResponse;
+        type Out = DeviceMgmtRequest;
+
+        async fn on_message(&self, response: Self::In, _: Sender<Self::Out>) -> Result<()> {
+            match response {
+                DeviceMgmtResponse::List(devices) => {
+                    tracing::debug!(count = devices.len(), "Received this server's devices");
+                    *REGISTERED_DEVICES.write().unwrap() = devices.clone();
+                    let _ = DEVICE_BROADCAST.send(devices);
+                    release_unregistered().await;
+                }
+                DeviceMgmtResponse::Error(e) => {
+                    tracing::warn!(error = %e, "Device management error");
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Keep [`REGISTERED_DEVICES`] on the local stratum server `instance` equal to
+    /// the devices it is the gateway of, for as long as the server runs. While
+    /// the global stratum server is away, it keeps the ones it has.
+    pub async fn follow_gateway_devices(network: NetworkManager, instance: InstanceId) {
+        let mut upstream = network.relay.upstream();
+        loop {
+            let link = upstream
+                .borrow_and_update()
+                .as_ref()
+                .and_then(Weak::upgrade);
+            if let Some(link) = link
+                && let Err(e) = link
+                    .open_stream(
+                        DeviceMgmtRequester,
+                        DeviceMgmtRequest::SubscribeGateway { gateway: instance },
+                    )
+                    .await
+            {
+                tracing::warn!(error = %e, "Failed to ask for this server's devices");
+            }
+
+            // The subscription lasts as long as the link, and each new link is
+            // announced here.
+            if upstream.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Server side of the management stream.
     #[derive(Stream, Default)]
     pub struct DeviceMgmtResponder;
@@ -151,33 +247,10 @@ mod server {
         async fn on_message(&self, request: Self::In, sender: Sender<Self::Out>) -> Result<()> {
             match request {
                 DeviceMgmtRequest::Subscribe => {
-                    // Snapshot first, then live updates.
-                    sender.send(DeviceMgmtResponse::List(snapshot())).await?;
-
-                    let mut rx = DEVICE_BROADCAST.subscribe();
-                    let sender = sender.clone();
-                    tokio::spawn(async move {
-                        loop {
-                            match rx.recv().await {
-                                Ok(list) => {
-                                    if sender.send(DeviceMgmtResponse::List(list)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                // Dropped messages: resend the current snapshot.
-                                Err(broadcast::error::RecvError::Lagged(_)) => {
-                                    if sender
-                                        .send(DeviceMgmtResponse::List(snapshot()))
-                                        .await
-                                        .is_err()
-                                    {
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                    });
+                    tokio::spawn(follow(sender, None));
+                }
+                DeviceMgmtRequest::SubscribeGateway { gateway } => {
+                    tokio::spawn(follow(sender, Some(gateway)));
                 }
                 DeviceMgmtRequest::Register { server, mut device } => {
                     // Record which server this probe is associated with so the
@@ -203,6 +276,7 @@ mod server {
                         devices.retain(|d| d.id != id);
                     }
                     commit();
+                    release_unregistered().await;
                 }
             }
             Ok(())
@@ -282,6 +356,57 @@ mod server {
             assert_eq!(gateways("192.0.2.3"), [gs]);
             assert_eq!(gateway_of(&site.parse().unwrap()), Some(ls));
             assert_eq!(add_discovered(ls, vec![device("192.0.2.2", site)]), 0);
+        }
+
+        /// A local stratum server is sent the devices it is the gateway of, with
+        /// their credentials, and nobody else's. One that turns out to be on its
+        /// network later follows.
+        #[tokio::test]
+        async fn a_gateway_receives_only_its_own_devices() {
+            let (site, other) = (
+                "site-c.example.com:8768/default",
+                "gs-c.example.com:8768/default",
+            );
+            let (gs, ls) = (
+                InstanceId::random(InstanceType::Server),
+                InstanceId::random(InstanceType::Server),
+            );
+            let mut camera = device("192.0.2.4", site);
+            camera.vnc = Some(crate::config::VncProbeConfig {
+                password: Some(roniker::Secret::new("hunter2".into())),
+                ..Default::default()
+            });
+            add_discovered(ls, vec![camera.clone()]);
+            add_discovered(gs, vec![device("192.0.2.5", other)]);
+
+            let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+            DeviceMgmtResponder
+                .on_message(DeviceMgmtRequest::SubscribeGateway { gateway: ls }, tx)
+                .await
+                .unwrap();
+            // Through the encoding they travel in, which has to keep secrets.
+            let mut next = async || {
+                let response = rx.recv().await.expect("the subscription is open");
+                let bytes = serde_cbor::to_vec(&response).unwrap();
+                match serde_cbor::from_slice(&bytes).unwrap() {
+                    DeviceMgmtResponse::List(devices) => {
+                        devices.into_iter().map(|d| d.device).collect::<Vec<_>>()
+                    }
+                    DeviceMgmtResponse::Error(e) => panic!("{e}"),
+                }
+            };
+            assert_eq!(next().await, [camera.clone()]);
+
+            // The other tests change the list too, so skip what they cause.
+            set_gateway(other.parse().unwrap(), ls);
+            let moved = device("192.0.2.5", other);
+            loop {
+                let devices = next().await;
+                if devices.len() > 1 {
+                    assert_eq!(devices, [camera, moved]);
+                    break;
+                }
+            }
         }
     }
 }
@@ -403,7 +528,7 @@ mod client {
 }
 
 #[cfg(feature = "server")]
-pub use server::{add_discovered, set_gateway};
+pub use server::{add_discovered, follow_gateway_devices, set_gateway};
 
 #[cfg(feature = "client")]
 pub use client::{DeviceMgmtRequester, delete_device, list_once, register_device, subscribe};

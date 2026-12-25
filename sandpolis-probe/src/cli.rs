@@ -159,9 +159,27 @@ async fn service(
 
     let conn = sandpolis_client::sync::require_connection(Duration::from_secs(10)).await?;
 
-    let response =
-        probe_service::request_once(conn, device.body(), protocol, op, Duration::from_secs(60))
-            .await;
+    // The server that reaches the device answers. When the list doesn't say which
+    // that is (reading it takes a permission this user may lack), the connected
+    // server either has the device itself or knows what's wrong.
+    let gateway = crate::management::list_once(conn.clone(), Duration::from_secs(10))
+        .await
+        .ok()
+        .and_then(|devices| devices.iter().find(|d| d.id == device).map(|d| d.gateway));
+
+    let response = probe_service::request_once(
+        conn,
+        gateway,
+        device.body(),
+        protocol,
+        op,
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(|e| match gateway {
+        Some(gateway) => anyhow::anyhow!("no answer from {gateway}, the device's gateway: {e}"),
+        None => e,
+    });
 
     match response {
         Ok(ProbeServiceResponse::Containers(containers)) => {
