@@ -1055,4 +1055,36 @@ mod test {
         assert!(started.elapsed() < webtransport::FALLBACK_DELAY);
         Ok(())
     }
+
+    /// A server that turns a peer away closes the session right after
+    /// accepting it, and that close can overtake the acceptance. Whichever
+    /// arrives first, the dialer learns the code.
+    #[tokio::test]
+    async fn a_refusal_carries_its_code_however_it_arrives() -> Result<()> {
+        let harness = Harness::new()?;
+        for _ in 0..50 {
+            let serve = async {
+                let request = harness.endpoint.accept().await.await?;
+                request
+                    .accept()
+                    .await?
+                    .close(webtransport::close::AUTH_REQUIRED, b"login required");
+                anyhow::Ok(())
+            };
+            let dial = async {
+                let connection = harness.dialer.connect([]).await?;
+                webtransport::accept(connection).await?;
+                anyhow::Ok(())
+            };
+            let (served, dialed) = tokio::join!(serve, dial);
+            served?;
+
+            let error = dialed.expect_err("the server refused the session");
+            let refused = error
+                .downcast_ref::<webtransport::Refused>()
+                .ok_or_else(|| anyhow!("not a refusal: {error:#}"))?;
+            assert_eq!(refused.code, webtransport::close::AUTH_REQUIRED);
+        }
+        Ok(())
+    }
 }

@@ -291,9 +291,10 @@ impl DatabaseManager {
 /// Create an in-memory database for testing.
 #[macro_export]
 macro_rules! test_db {
-    ($($model:ident),+ $(,)?) => {{
+    ($($(#[$meta:meta])* $model:ident),+ $(,)?) => {{
         let models = Box::leak(Box::new(native_db::Models::new()));
         $(
+            $(#[$meta])*
             models.define::<$model>().unwrap();
         )+
 

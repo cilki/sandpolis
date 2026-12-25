@@ -118,20 +118,12 @@ pub async fn ensure_authenticated(
     }
 
     for connection in state.server.server_connections() {
-        if !connection.banner.users_configured {
+        if !connection.awaiting_login() {
             continue;
         }
 
         if let Some(token) = state.server.saved_token(&connection.url) {
             *connection.token.write().unwrap() = Some(token);
-        }
-        if connection
-            .token
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|token| token.is_usable())
-        {
             continue;
         }
 
@@ -193,7 +185,7 @@ pub fn spawn_client_sync(state: InstanceState) {
             for connection in conns {
                 let has_ws = connection.inner.read().unwrap().is_some();
                 tracing::debug!(has_ws, "spawn_client_sync: connection slot");
-                if has_ws {
+                if has_ws || connection.awaiting_login() {
                     continue;
                 }
                 tracing::info!("spawn_client_sync: opening session");
@@ -238,9 +230,11 @@ pub fn spawn_client_sync(state: InstanceState) {
                         );
                     }
                     Err(e) if e.is::<sandpolis_server::AuthRequired>() => {
-                        // The user hasn't logged in yet; the login dialog is
-                        // (or will be) up, and this loop retries after it.
+                        // The realm gained users since the banner was fetched,
+                        // or the token is no longer good. The GUI brings up
+                        // the login dialog, and this loop retries after it.
                         tracing::debug!("Sync session awaiting login");
+                        sandpolis_client::sync::record_connect_failure(&connection.url, &e);
                     }
                     Err(e) => {
                         tracing::info!(error = %e, "Failed to open sync session");

@@ -36,6 +36,7 @@ use std::task::{Context, Poll};
 use tokio_util::bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 use wtransport::endpoint::endpoint_side;
+use wtransport::error::{ConnectingError, ConnectionError};
 use wtransport::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, VarInt};
 
 /// The path a dialer requests its session on. Anything else is answered with
@@ -307,12 +308,8 @@ pub async fn open(connection: Connection, instance: InstanceId) -> Result<Sessio
 pub async fn accept(connection: Connection) -> Result<(InstanceId, Session)> {
     let stream = match connection.accept_bi().await {
         Ok(stream) => stream,
-        Err(wtransport::error::ConnectionError::ApplicationClosed(close)) => {
-            return Err(Refused {
-                code: close.code(),
-                reason: String::from_utf8_lossy(close.reason()).into_owned(),
-            }
-            .into());
+        Err(ConnectionError::ApplicationClosed(close)) => {
+            return Err(Refused::from(close).into());
         }
         Err(e) => return Err(anyhow!(e).context("Waiting for the control stream")),
     };
@@ -343,6 +340,15 @@ impl std::fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
+
+impl From<wtransport::error::ApplicationClose> for Refused {
+    fn from(close: wtransport::error::ApplicationClose) -> Self {
+        Self {
+            code: close.code(),
+            reason: String::from_utf8_lossy(close.reason()).into_owned(),
+        }
+    }
+}
 
 /// The endpoint a server accepts sessions on: the same address as its HTTP
 /// listener, over UDP.
@@ -485,6 +491,11 @@ impl Dialer {
     /// [`FALLBACK_DELAY`] passes without an answer — without giving up on the
     /// ones still pending — and the first session to open wins. The others
     /// are dropped, which abandons their handshakes.
+    ///
+    /// A server that turns the peer away does so right after accepting the
+    /// session, and its close can overtake the acceptance. That surfaces here
+    /// as the same [`Refused`] that [`accept`] returns when it doesn't, and is
+    /// final: the server was reached, so there is no other address to try.
     pub async fn connect(
         &self,
         headers: impl IntoIterator<Item = (String, String)>,
@@ -520,6 +531,9 @@ impl Dialer {
                         self.preferred.store(index, Ordering::Relaxed);
                         return Ok(connection);
                     }
+                    Err(ConnectingError::ConnectionError(
+                        ConnectionError::ApplicationClosed(close),
+                    )) => return Err(Refused::from(close).into()),
                     Err(error) => {
                         last_error = Some(error);
                         if let Some(index) = remaining.pop_front() {

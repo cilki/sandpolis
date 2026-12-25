@@ -25,6 +25,7 @@ use sandpolis_instance::{ClusterId, InstanceId, InstanceType};
 use sandpolis_macros::data;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt::Display;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info};
@@ -184,6 +185,7 @@ impl ServerManager {
             cluster_id: cert.cluster_id()?,
             url,
             token: Arc::new(RwLock::new(None)),
+            login_required: Arc::new(AtomicBool::new(false)),
             #[cfg(feature = "server")]
             stratum: (self.instance_type == InstanceType::Server).then(|| self.stratum.clone()),
         })
@@ -293,6 +295,11 @@ pub struct ServerConnection {
     /// request once set. Empty on open realms and before login.
     pub token: Arc<RwLock<Option<user::ClientAuthToken>>>,
 
+    /// Set once the server has refused a session for lack of a login. The
+    /// banner usually says so first, but it is only as fresh as this
+    /// connection, and users may have been added to the realm since.
+    login_required: Arc<AtomicBool>,
+
     /// The stratum of the server making this connection, announced to the peer
     /// so it can enforce that a network has exactly one global stratum server.
     /// `None` unless this process is actually running a server: a client or
@@ -309,6 +316,32 @@ impl Drop for ServerConnection {
 }
 
 impl ServerConnection {
+    /// Whether the server is known to want a login that hasn't happened yet.
+    ///
+    /// Opening a session before then can only be refused, and the server logs
+    /// every refusal as an authentication failure, which is what fail2ban bans
+    /// an address for. So nothing should be dialed while this holds.
+    pub fn awaiting_login(&self) -> bool {
+        (self.banner.users_configured || self.login_required.load(Ordering::Relaxed))
+            && !self
+                .token
+                .read()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|token| token.is_usable())
+    }
+
+    /// Take note that the server wants a login despite the `token` it was
+    /// shown. That token won't do any better next time, so it is dropped,
+    /// unless a login has replaced it in the meantime.
+    fn login_refused(&self, token: Option<user::ClientAuthToken>) {
+        self.login_required.store(true, Ordering::Relaxed);
+        let mut current = self.token.write().unwrap();
+        if *current == token {
+            *current = None;
+        }
+    }
+
     /// The peer's instance id, known once the session is up.
     pub fn remote_instance(&self) -> Option<InstanceId> {
         self.inner
@@ -336,7 +369,8 @@ impl ServerConnection {
             ("x-instance-id".to_string(), instance_id.to_string()),
         ];
 
-        if let Some(token) = self.token.read().unwrap().as_ref() {
+        let token = self.token.read().unwrap().clone();
+        if let Some(token) = &token {
             headers.push(("authorization".to_string(), format!("Bearer {}", token.0)));
         }
 
@@ -347,19 +381,22 @@ impl ServerConnection {
             headers.push(("x-stratum".to_string(), stratum.header_value().to_string()));
         }
 
-        let connection = self.dialer.connect(headers).await?;
-
         // The server decides whether we may attach only once the session is
         // up, since the realm comes off the certificate chain of the
         // connection itself. It says yes by opening the control stream, and
         // no by closing with a code — of which "log in first" is the one
         // callers must be able to tell apart from the server being down.
-        let (remote_instance, session) = match webtransport::accept(connection).await {
+        let attached = async {
+            let connection = self.dialer.connect(headers).await?;
+            webtransport::accept(connection).await
+        };
+        let (remote_instance, session) = match attached.await {
             Ok(accepted) => accepted,
             Err(e) => {
                 if e.downcast_ref::<webtransport::Refused>()
                     .is_some_and(|refused| refused.code == webtransport::close::AUTH_REQUIRED)
                 {
+                    self.login_refused(token);
                     return Err(AuthRequired.into());
                 }
                 return Err(e);

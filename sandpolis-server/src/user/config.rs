@@ -6,8 +6,7 @@ use std::time::Duration;
 
 /// A user's username is forever unchangable.
 ///
-/// A newtype rather than a string as far as serde is concerned, so a realm
-/// config spells it `("admin")`.
+/// A realm config spells it as a plain string: `"admin"`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct UserName(pub(super) String);
 

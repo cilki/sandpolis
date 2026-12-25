@@ -277,48 +277,42 @@ pub fn handle_login_phase2(
 
 /// Open the login dialog on startup when a connected server requires a login
 /// and no saved token covers it. Open realms and servers with a usable cached
-/// token never show the dialog.
+/// token never show the dialog. Once dismissed it stays away, until a login
+/// that did happen stops being good (the token expired or was refused).
 pub fn prompt_login_on_connect(
     mut login_state: ResMut<LoginDialogState>,
     server_manager: Res<sandpolis_server::ServerManager>,
     mut prompted: bevy::prelude::Local<bool>,
 ) {
-    if *prompted || login_state.show {
+    if login_state.show {
         return;
     }
 
-    for connection in server_manager.server_connections() {
-        if !connection.banner.users_configured {
-            continue;
-        }
-        if connection
-            .token
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|token| token.is_usable())
-        {
-            continue;
-        }
-
-        debug!(url = %connection.url, "Server requires login");
-        login_state.server_address = connection.url.to_string();
-
-        // Pre-fill the username from the saved server entry, if any
-        for server in server_manager.servers.iter() {
-            let server = server.read();
-            if server.address == connection.url && !server.user.is_empty() {
-                login_state.username = server.user.to_string();
-            }
-        }
-
-        login_state.phase = LoginPhase::Credentials {
-            banner: connection.banner.clone(),
-        };
-        login_state.show = true;
-        *prompted = true;
+    let connections = server_manager.server_connections();
+    let Some(connection) = connections.iter().find(|c| c.awaiting_login()) else {
+        *prompted = false;
+        return;
+    };
+    if *prompted {
         return;
     }
+
+    debug!(url = %connection.url, "Server requires login");
+    login_state.server_address = connection.url.to_string();
+
+    // Pre-fill the username from the saved server entry, if any
+    for server in server_manager.servers.iter() {
+        let server = server.read();
+        if server.address == connection.url && !server.user.is_empty() {
+            login_state.username = server.user.to_string();
+        }
+    }
+
+    login_state.phase = LoginPhase::Credentials {
+        banner: connection.banner.clone(),
+    };
+    login_state.show = true;
+    *prompted = true;
 }
 
 /// System to check for saved servers and skip to phase 2 if applicable
