@@ -134,12 +134,6 @@ impl AuditdService {
             }
         };
 
-        // Already seen before a restart or log rotation
-        if let Some(c) = *cursor
-            && msg.id <= c
-        {
-            return Ok(false);
-        }
         *cursor = Some(msg.id);
 
         let Some((event, verdict)) = crate::rules::to_event(&msg, line, self.instance_id) else {
@@ -229,6 +223,27 @@ impl AuditdService {
     }
 }
 
+/// Where to resume reading a log that was already read up to `cursor`: just past
+/// the last record of that event, or at the start when the log doesn't hold it,
+/// since it was then rotated after `cursor` was read.
+///
+/// Finding the event itself, rather than skipping the ids that sort before it,
+/// is what keeps the records an ordering would lose. An event's records all
+/// share one id, events are logged slightly out of order, and a clock that was
+/// set back gives every new event an older id.
+fn resume_offset(log: &[u8], cursor: EventID) -> u64 {
+    let parser = Parser::default();
+    let mut end = 0;
+    let mut resume = 0;
+    for line in log.split_inclusive(|&b| b == b'\n') {
+        end += line.len();
+        if parser.parse(line).is_ok_and(|msg| msg.id == cursor) {
+            resume = end;
+        }
+    }
+    resume as u64
+}
+
 /// A stable identity for rotation detection; falls back to length-only
 /// detection where inodes don't exist.
 #[cfg(unix)]
@@ -265,6 +280,7 @@ impl Service for AuditdService {
         let mut throttle = Throttle::default();
         let mut cursor = self.cursor();
         let mut warned = false;
+        let mut rotated = false;
 
         'open: loop {
             // Open the log, waiting patiently if auditd isn't there (yet)
@@ -286,15 +302,20 @@ impl Service for AuditdService {
             };
             warned = false;
 
-            // With no cursor there is no way to tell old records from new, so
-            // start at the end rather than flooding the database with history.
-            // With one, scan the whole file and let the cursor skip what's
-            // already been seen.
-            let mut pos = if cursor.is_none() {
-                file.seek(SeekFrom::End(0)).await?
-            } else {
-                0
+            let start = match cursor {
+                Some(cursor) => {
+                    let mut log = Vec::new();
+                    file.read_to_end(&mut log).await?;
+                    SeekFrom::Start(resume_offset(&log, cursor))
+                }
+                // Everything in a log that replaced the one being tailed is new.
+                None if rotated => SeekFrom::Start(0),
+                // Otherwise there is no way to tell old records from new, so
+                // start at the end rather than flooding the database with
+                // history.
+                None => SeekFrom::End(0),
             };
+            let mut pos = file.seek(start).await?;
 
             let mut carry: Vec<u8> = Vec::new();
             loop {
@@ -335,12 +356,12 @@ impl Service for AuditdService {
                 }
 
                 // Rotation: the path now names a different file, or the file
-                // was truncated under us. Reopen and rescan; the cursor keeps
-                // old records from coming back.
+                // was truncated under us. Reopen it and pick up at the cursor.
                 match tokio::fs::metadata(&self.path).await {
                     Ok(meta) if file_id(&meta) == inode && meta.len() >= pos => {}
                     _ => {
                         debug!(path = %self.path.display(), "Audit log rotated; reopening");
+                        rotated = true;
                         continue 'open;
                     }
                 }
@@ -419,6 +440,71 @@ mod tests {
         cancel.cancel();
         task.await??;
         Ok(())
+    }
+
+    /// Records of `ty` with the given event id.
+    fn record(ty: &str, id: &str) -> String {
+        format!("type={ty} msg=audit({id}): auid=1000 ses=2 res=1\n")
+    }
+
+    /// The order events are logged in isn't the order of their ids, and one
+    /// event can span several records.
+    #[test_log::test(tokio::test)]
+    async fn ingests_records_whatever_their_ids() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.log");
+        std::fs::write(&path, "")?;
+
+        let service = service(&path)?;
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let service = service.clone();
+            let cancel = cancel.clone();
+            async move { service.run(cancel).await }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut log = std::fs::OpenOptions::new().append(true).open(&path)?;
+        // Two records of one event
+        log.write_all(record("SYSCALL", "1723400010.000:500").as_bytes())?;
+        log.write_all(record("CONFIG_CHANGE", "1723400010.000:500").as_bytes())?;
+        // An event that began before the last one was logged
+        log.write_all(record("ANOM_ABEND", "1723400009.900:499").as_bytes())?;
+        // The clock was set back an hour
+        log.write_all(record("ADD_USER", "1723396410.000:501").as_bytes())?;
+        log.flush()?;
+
+        wait_for_events(&service, 3).await;
+        let mut types: Vec<_> = service
+            .events
+            .iter()
+            .map(|e| e.read().record_type.clone())
+            .collect();
+        types.sort();
+        assert_eq!(types, ["ADD_USER", "ANOM_ABEND", "CONFIG_CHANGE"]);
+
+        cancel.cancel();
+        task.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn resumes_after_the_cursors_event() {
+        let cursor = EventID {
+            timestamp: 1723400010000,
+            sequence: 500,
+        };
+        let seen = record("SYSCALL", "1723400010.000:500")
+            + &record("ADD_USER", "1723400009.000:499")
+            + &record("CONFIG_CHANGE", "1723400010.000:500");
+        let new = record("ADD_USER", "1723396410.000:501");
+
+        assert_eq!(
+            resume_offset((seen.clone() + &new).as_bytes(), cursor),
+            seen.len() as u64
+        );
+        // Rotated since: none of it has been read
+        assert_eq!(resume_offset(new.as_bytes(), cursor), 0);
     }
 
     #[test_log::test(tokio::test)]
