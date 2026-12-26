@@ -2,8 +2,9 @@ use super::{ActiveState, SystemdUnitData, SystemdUnitDataKey};
 use anyhow::Result;
 use sandpolis_agent::Collector;
 use sandpolis_instance::InstanceId;
-use sandpolis_instance::database::{DataCondition, RealmDatabase, ResidentVec};
+use sandpolis_instance::database::{Data, DataCondition, RealmDatabase, ResidentVec};
 use sandpolis_instance::notification::{Notification, notify};
+use std::collections::HashSet;
 use std::str::FromStr;
 use tracing::trace;
 use zbus::Connection;
@@ -82,17 +83,12 @@ impl SystemdCollector {
         }
         Ok(self.connection.as_ref().unwrap())
     }
-}
 
-impl Collector for SystemdCollector {
-    async fn refresh(&mut self) -> Result<()> {
-        let connection = self.connection().await?.clone();
-        let manager = ManagerProxy::new(&connection).await?;
-        let units = manager.list_units().await?;
-        trace!(count = units.len(), "Polled systemd units");
-
+    /// Bring the stored units in line with a complete listing, notifying about
+    /// any that have failed since the last one.
+    fn apply(&self, units: &[UnitListEntry]) -> Result<()> {
         // Update or add any units reported by systemd
-        'next_unit: for unit in &units {
+        'next_unit: for unit in units {
             let reported = ActiveState::from_str(&unit.active_state)
                 .unwrap_or(ActiveState::Unknown(unit.active_state.clone()));
 
@@ -130,7 +126,33 @@ impl Collector for SystemdCollector {
                 .push(SystemdUnitData::collected(unit, self.instance_id))?;
         }
 
+        // systemd only lists the units it has loaded, and unloads one that has
+        // nothing left to say: a session that ended, a failure that was reset.
+        // Keeping the row would report its last state forever, and swallow the
+        // notification if it fails again.
+        let live: HashSet<&str> = units.iter().map(|unit| unit.name.as_str()).collect();
+        let stale: Vec<_> = self
+            .data
+            .iter()
+            .filter(|unit| !live.contains(unit.read().name.as_str()))
+            .map(|unit| unit.read().id())
+            .collect();
+        for id in stale {
+            self.data.remove(id)?;
+        }
+
         Ok(())
+    }
+}
+
+impl Collector for SystemdCollector {
+    async fn refresh(&mut self) -> Result<()> {
+        let connection = self.connection().await?.clone();
+        let manager = ManagerProxy::new(&connection).await?;
+        let units = manager.list_units().await?;
+        trace!(count = units.len(), "Polled systemd units");
+
+        self.apply(&units)
     }
 }
 
@@ -155,6 +177,61 @@ mod tests {
     use sandpolis_instance::database::DatabaseManager;
     use sandpolis_instance::realm::RealmName;
     use sandpolis_instance::test_db;
+
+    /// A unit as `ListUnits` reports it.
+    fn unit(name: &str, active_state: &str) -> UnitListEntry {
+        let path = zbus::zvariant::OwnedObjectPath::try_from("/").unwrap();
+        UnitListEntry {
+            name: name.into(),
+            description: String::new(),
+            load_state: "loaded".into(),
+            active_state: active_state.into(),
+            sub_state: active_state.into(),
+            followed: String::new(),
+            object_path: path.clone(),
+            job_id: 0,
+            job_type: String::new(),
+            job_object_path: path,
+        }
+    }
+
+    #[tokio::test]
+    #[test_log::test]
+    async fn forgets_units_systemd_unloaded() -> Result<()> {
+        let database: DatabaseManager = test_db!(SystemdUnitData);
+        let realm = database.realm(RealmName::default())?;
+        let collector =
+            SystemdCollector::new(realm.clone(), sandpolis_instance::AgentId::random().into())?;
+
+        // Read from the database, because `ResidentVec` catches up with a
+        // removal asynchronously.
+        let stored = || -> Result<Vec<(String, ActiveState)>> {
+            let r = realm.r_transaction()?;
+            let mut units = r
+                .scan()
+                .primary::<SystemdUnitData>()?
+                .all()?
+                .map(|unit| unit.map(|unit| (unit.name, unit.active_state)))
+                .collect::<Result<Vec<_>, _>>()?;
+            units.sort_by(|a, b| a.0.cmp(&b.0));
+            Ok(units)
+        };
+
+        collector.apply(&[
+            unit("backup.service", "failed"),
+            unit("session-1.scope", "active"),
+            unit("sshd.service", "active"),
+        ])?;
+        assert_eq!(stored()?.len(), 3);
+
+        // The session ended and the failure was reset
+        collector.apply(&[unit("sshd.service", "active")])?;
+        assert_eq!(
+            stored()?,
+            vec![("sshd.service".to_string(), ActiveState::Active)]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     #[test_log::test]
