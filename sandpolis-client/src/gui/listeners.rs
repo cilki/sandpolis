@@ -66,6 +66,12 @@ pub async fn setup_all_listeners(
         }
     });
 
+    // Which server each agent is attached to arrives by replication too.
+    let tx_liveness = tx.clone();
+    network.liveness.listen(move |_event| {
+        let _ = tx_liveness.send(DatabaseUpdate::NetworkTopologyChanged);
+    });
+
     // Identity rows arrive by replication after login and are what put agents on
     // the graph — the client holds no connection to any of them, so nothing else
     // would ever announce one.

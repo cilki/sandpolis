@@ -98,6 +98,23 @@ pub fn reachable(
     }
 }
 
+/// Every attachment that is currently up, as `(server, attached instance)`.
+///
+/// Resolved the way [`reachable`] is, so a server that's gone doesn't keep the
+/// instances it last saw attached to it.
+pub fn attachments(
+    rows: impl IntoIterator<Item = LivenessData>,
+    direct: impl IntoIterator<Item = InstanceId>,
+) -> BTreeSet<(InstanceId, InstanceId)> {
+    let rows: Vec<LivenessData> = rows.into_iter().filter(|row| row.online).collect();
+    let online = reachable(rows.iter().cloned(), direct);
+
+    rows.iter()
+        .filter(|row| online.contains(&row._instance_id))
+        .map(|row| (row._instance_id, row.subject))
+        .collect()
+}
+
 /// The rows in `data` that `observer` wrote about `subject`, if any.
 ///
 /// A server only ever edits its own opinion — someone else's row is not ours to
@@ -154,6 +171,32 @@ mod test_reachable {
 
         assert!(!online.contains(&ls));
         assert!(!online.contains(&agent));
+    }
+
+    /// Who is attached to whom, across strata and without the instances a dead
+    /// or disconnected server last saw.
+    #[test]
+    fn attachments_name_the_server_in_between() {
+        let gs = InstanceId::from(ServerId::random());
+        let ls = InstanceId::from(ServerId::random());
+        let dead = InstanceId::from(ServerId::random());
+        let agents: Vec<_> = (0..3)
+            .map(|_| InstanceId::from(AgentId::random()))
+            .collect();
+
+        let rows = vec![
+            row(gs, ls, true),
+            row(ls, agents[0], true),
+            row(gs, agents[1], false),
+            row(gs, dead, false),
+            row(dead, agents[2], true),
+        ];
+
+        assert_eq!(
+            attachments(rows.clone(), [gs]),
+            BTreeSet::from([(gs, ls), (ls, agents[0])])
+        );
+        assert!(attachments(rows, []).is_empty());
     }
 
     #[test]

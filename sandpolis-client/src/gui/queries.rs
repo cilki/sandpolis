@@ -1,7 +1,7 @@
 use anyhow::Result;
 use sandpolis_instance::InstanceId;
 use sandpolis_instance::InstanceManager;
-use sandpolis_instance::network::NetworkManager;
+use sandpolis_instance::network::{NetworkManager, liveness};
 
 /// Instance metadata returned from database queries
 #[derive(Clone, Debug)]
@@ -65,7 +65,10 @@ pub fn query_instance_metadata(id: InstanceId) -> Result<InstanceMetadata> {
 }
 
 /// Query network topology (edges between instances)
-/// Returns list of connections for the current layer
+///
+/// The connection rows only cover the sockets this client holds, which are to
+/// servers. What's attached to those servers comes from the liveness rows they
+/// replicate.
 pub fn query_network_topology(network_manager: &NetworkManager) -> Result<Vec<NetworkEdge>> {
     let mut edges = Vec::new();
 
@@ -82,7 +85,33 @@ pub fn query_network_topology(network_manager: &NetworkManager) -> Result<Vec<Ne
         }
     }
 
+    edges.extend(
+        query_attachments(network_manager)
+            .into_iter()
+            .map(|(server, attached)| NetworkEdge {
+                from: server,
+                to: attached,
+            }),
+    );
+
     Ok(edges)
+}
+
+/// Every instance that is attached to a server right now, as
+/// `(server, attached instance)`. See [`liveness::attachments`].
+pub fn query_attachments(
+    network_manager: &NetworkManager,
+) -> std::collections::BTreeSet<(InstanceId, InstanceId)> {
+    liveness::attachments(
+        network_manager
+            .liveness
+            .iter()
+            .map(|row| row.read().clone()),
+        network_manager
+            .connections
+            .iter()
+            .filter_map(|connection| connection.read().remote_instance),
+    )
 }
 
 /// Network statistics for an instance

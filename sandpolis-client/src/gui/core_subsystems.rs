@@ -11,6 +11,7 @@
 
 use crate::gui::input::LoginDialogState;
 use crate::gui::node_panel::PanelTargetExt;
+use crate::gui::queries::query_attachments;
 use crate::gui::ui::subsystem::{RegisterSubsystemClient, SubsystemClientInfo};
 use bevy::prelude::*;
 use gesso::ui::bind::bind_text;
@@ -82,45 +83,37 @@ fn describe_route(network: &NetworkManager, instance: InstanceId, via_gateway: b
     }
 }
 
-/// One line on how (and how much) this client is talking to `instance`.
+/// One line on how `instance` is reached: over a connection of this client's
+/// own, or through the server it's attached to.
 fn describe_link(network: &NetworkManager, instance: InstanceId) -> String {
     let mut connections = 0usize;
-    let mut read = 0u64;
-    let mut written = 0u64;
+    let mut latency: Option<u32> = None;
     for connection in network.connections.iter() {
         let data = connection.read();
         if data._instance_id == instance || data.remote_instance == Some(instance) {
             connections += 1;
-            read += data.read_bytes;
-            written += data.write_bytes;
+            latency = latency.into_iter().chain(data.latency).min();
         }
     }
-    if connections == 0 {
-        return "Not connected".to_string();
+    if connections > 0 {
+        let mut line = format!(
+            "{connections} connection{}",
+            if connections == 1 { "" } else { "s" }
+        );
+        // Unknown until the first keepalive is answered
+        if let Some(micros) = latency {
+            line.push_str(&format!(", {:.1} ms away", micros as f64 / 1000.0));
+        }
+        return line;
     }
-    format!(
-        "{} connection{} — {} read / {} written",
-        connections,
-        if connections == 1 { "" } else { "s" },
-        format_bytes(read),
-        format_bytes(written),
-    )
-}
 
-/// Format a byte count for a one-line summary.
-fn format_bytes(bytes: u64) -> String {
-    const GB: f64 = 1e9;
-    const MB: f64 = 1e6;
-    const KB: f64 = 1e3;
-    let value = bytes as f64;
-    if value >= GB {
-        format!("{:.1} GB", value / GB)
-    } else if value >= MB {
-        format!("{:.1} MB", value / MB)
-    } else if value >= KB {
-        format!("{:.1} KB", value / KB)
-    } else {
-        format!("{bytes} B")
+    // Agents (and servers this client didn't dial) hold no connection to it
+    match query_attachments(network)
+        .into_iter()
+        .find(|(_, attached)| *attached == instance)
+    {
+        Some((server, _)) => format!("Attached to {server}"),
+        None => "Not connected".to_string(),
     }
 }
 
@@ -153,5 +146,49 @@ impl Plugin for CoreSubsystemsPlugin {
                     });
                 }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::Result;
+    use sandpolis_instance::network::liveness::LivenessData;
+    use sandpolis_instance::network::{ConnectionData, NetworkManagerData};
+    use sandpolis_instance::{AgentId, ClientId, ServerId, test_db};
+
+    /// A client only ever connects to servers, so what it says about an agent
+    /// has to come from the server the agent is attached to.
+    #[tokio::test]
+    async fn an_agent_is_reached_through_its_server() -> Result<()> {
+        let client = InstanceId::from(ClientId::random());
+        let server = InstanceId::from(ServerId::random());
+        let agent = InstanceId::from(AgentId::random());
+        let network =
+            NetworkManager::new(test_db!(ConnectionData, LivenessData, NetworkManagerData)).await?;
+
+        network.liveness.push(LivenessData {
+            online: true,
+            ..LivenessData::observation(server, agent)
+        })?;
+        // Nobody to vouch for the agent until the server is reached
+        assert_eq!(describe_link(&network, agent), "Not connected");
+
+        let mut connection = ConnectionData::scoped(client);
+        connection.remote_instance = Some(server);
+        connection.latency = Some(1500);
+        network.connections.push(connection)?;
+
+        assert_eq!(describe_link(&network, server), "1 connection, 1.5 ms away");
+        assert_eq!(
+            describe_link(&network, agent),
+            format!("Attached to {server}")
+        );
+        let edges: Vec<_> = crate::gui::queries::query_network_topology(&network)?
+            .into_iter()
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert_eq!(edges, vec![(client, server), (server, agent)]);
+        Ok(())
     }
 }
