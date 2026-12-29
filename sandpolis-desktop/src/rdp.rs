@@ -38,10 +38,10 @@ mod server {
         DesktopStreamPointerButton, last_response,
     };
     use anyhow::{Context, Result, anyhow, bail};
-    use ironrdp_connector::{ClientConnector, Config, Credentials, DesktopSize};
+    use ironrdp_connector::{AudioPlaybackMode, ClientConnector, Config, Credentials, DesktopSize};
     use ironrdp_graphics::image_processing::PixelFormat;
     use ironrdp_input::{Database, MouseButton, MousePosition, Operation};
-    use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
+    use ironrdp_pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
     use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
     use ironrdp_pdu::rdp::client_info::{OptionalSystemTime, PerformanceFlags, TimezoneInfo};
     use ironrdp_session::image::DecodedImage;
@@ -59,16 +59,18 @@ mod server {
 
     /// Stream responder that mirrors an RDP device into the desktop subsystem.
     ///
-    /// IronRDP is async, so the session lives on a tokio task rather than the
-    /// dedicated OS thread the (blocking) VNC crate needs. The connection is
-    /// owned by that task, spawned before [`Start`](RdpStreamRequest::Start)
-    /// returns: connecting inline would stall the connection's dispatch loop,
-    /// since responder handlers run on the socket's receive path.
+    /// The session lives on a dedicated OS thread, like a VNC one. IronRDP is
+    /// async, but the compiler can't prove the future of its `connect_finalize`
+    /// `Send` (it drives an async closure), so it can't be part of a tokio task.
+    /// The connection is owned by that thread, spawned before
+    /// [`Start`](RdpStreamRequest::Start) returns: connecting inline would stall
+    /// the connection's dispatch loop, since responder handlers run on the
+    /// socket's receive path.
     #[derive(Stream, Default)]
     pub struct RdpStreamResponder {
-        /// Cancels the background session task (on `Stop` or drop).
+        /// Cancels the background session (on `Stop` or drop).
         cancel: CancellationToken,
-        /// Sends input to that task. `None` until `Start`.
+        /// Sends input to that session. `None` until `Start`.
         input: RwLock<Option<Sender<DesktopStreamInputEvent>>>,
     }
 
@@ -103,11 +105,16 @@ mod server {
 
                     let ip = device.device.ip;
                     let cancel = self.cancel.clone();
-                    tokio::spawn(async move {
-                        let result =
-                            run_session(config, ip, input_rx, sender.clone(), cancel).await;
-                        let _ = sender.send(last_response(result)).await;
-                    });
+                    let runtime = tokio::runtime::Handle::current();
+                    std::thread::Builder::new()
+                        .name("probe-rdp".into())
+                        .spawn(move || {
+                            runtime.block_on(async move {
+                                let result =
+                                    run_session(config, ip, input_rx, sender.clone(), cancel).await;
+                                let _ = sender.send(last_response(result)).await;
+                            })
+                        })?;
                 }
                 RdpStreamRequest::Input(event) => {
                     if let Some(tx) = self.input.read().await.as_ref() {
@@ -116,7 +123,7 @@ mod server {
                 }
                 RdpStreamRequest::Stop => {
                     self.cancel.cancel();
-                    // Drop the input sender so the task exits and a later Start
+                    // Drop the input sender so the session exits and a later Start
                     // can begin a fresh session.
                     *self.input.write().await = None;
                 }
@@ -189,7 +196,10 @@ mod server {
             hardware_id: None,
             request_data: None,
             autologon: false,
+            // Superseded by `audio_playback_mode`, but the struct still has it.
+            #[expect(deprecated)]
             enable_audio_playback: false,
+            audio_playback_mode: Some(AudioPlaybackMode::Disabled),
             performance_flags: PerformanceFlags::empty(),
             license_cache: None,
             timezone_info: TimezoneInfo {
@@ -201,6 +211,7 @@ mod server {
                 daylight_date: OptionalSystemTime(None),
                 daylight_bias: 0,
             },
+            dynamic_time_zone: None,
             compression_type: None,
             enable_server_pointer: false,
             pointer_software_rendering: true,
@@ -216,8 +227,10 @@ mod server {
             remote_application_mode: false,
             rail_support_level: RailSupportLevel::empty(),
             enable_audio_capture: false,
+            redirect_multiple_audio_devices: false,
             // No EGFX dynamic channel is registered, so don't advertise it.
             support_dyn_vc_gfx_protocol: false,
+            rdp_version: RdpVersion::V5_PLUS,
         }
     }
 
@@ -525,5 +538,82 @@ mod test_rdp_stream {
             panic!("the first response should be the failure");
         };
         assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
+    }
+
+    /// End-to-end against the probe test container's freerdp shadow server
+    /// (`sandpolis-probe/tests/`): connect, receive frames of the desktop, and
+    /// end the stream on `Stop`.
+    ///
+    /// ```shell
+    /// docker run --rm --network host -e SERVICES="vnc rdp" sandpolis/test-probe
+    /// cargo test -p sandpolis-desktop --features probe,server rdp_against_test_container -- --ignored
+    /// ```
+    ///
+    /// `RDP_TEST_PORT` points it at another port.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "needs the probe test container's RDP server"]
+    async fn rdp_against_test_container() {
+        // `main` does this for a real server.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let port = std::env::var("RDP_TEST_PORT")
+            .ok()
+            .map(|p| p.parse().expect("RDP_TEST_PORT is a port"));
+        let id = ProbeId::random();
+        REGISTERED_DEVICES.write().unwrap().push(RegisteredDevice {
+            id,
+            gateway: InstanceId::random(InstanceType::Server),
+            device: DeviceConfig {
+                rdp: Some(RdpProbeConfig {
+                    port,
+                    ..Default::default()
+                }),
+                ip: "127.0.0.1".parse().unwrap(),
+                ..Default::default()
+            },
+        });
+
+        let run = async {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            let responder = RdpStreamResponder::default();
+            let start = RdpStreamRequest::Start {
+                device_id: id.body(),
+            };
+            responder.on_message(start, tx.clone()).await.unwrap();
+
+            let size = match rx.recv().await {
+                Some(DesktopStreamResponse::Started { width, height }) => (width, height),
+                Some(DesktopStreamResponse::Failed(reason)) => panic!("{reason}"),
+                _ => panic!("the first response should be the start"),
+            };
+            // The first frames can be blank: every update sends the whole screen,
+            // however little of it the server has painted by then.
+            loop {
+                let Some(DesktopStreamResponse::Frame(frame)) = rx.recv().await else {
+                    panic!("a started session should send frames");
+                };
+                assert_eq!((frame.width, frame.height), (Some(size.0), Some(size.1)));
+                let pixels = zstd::decode_all(frame.pixel_data.unwrap().as_slice()).unwrap();
+                assert_eq!(pixels.len() as i32, size.0 * size.1 * 3);
+                if pixels.iter().any(|&byte| byte != 0) {
+                    break;
+                }
+            }
+
+            responder
+                .on_message(RdpStreamRequest::Stop, tx)
+                .await
+                .unwrap();
+            let last = loop {
+                match rx.recv().await {
+                    // Already on its way when the session was stopped.
+                    Some(DesktopStreamResponse::Frame(_)) => {}
+                    other => break other,
+                }
+            };
+            assert!(matches!(last, Some(DesktopStreamResponse::Stopped)));
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), run)
+            .await
+            .expect("the session finished within 60s");
     }
 }

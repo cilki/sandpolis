@@ -945,7 +945,9 @@ impl RealmCert {
         let key = PrivateKeyDer::try_from(self.key.clone().ok_or_else(|| anyhow!("No key"))?)
             .map_err(|e| anyhow!("Invalid private key: {e}"))?;
 
-        Ok(rustls::ClientConfig::builder()
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![CertificateDer::from(self.cert.clone())], key)?)
     }

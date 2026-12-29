@@ -25,7 +25,7 @@ os_info = { workspace = true }
 pem = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-rcgen = { version = "0.14.11", optional = true, features = [
+rcgen = { version = "0.14.12", optional = true, features = [
   "crypto",
   "pem",
   "x509-parser",
@@ -61,14 +61,14 @@ x509-parser = { version = "0.18.1" }
 notify-rust = { version = "4.19", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-jni = { version = "0.22.4", optional = true }
+jni = { version = "0.22.5", optional = true }
 ndk-context = { version = "0.1", optional = true }
 
 [dev-dependencies]
 test-log = { version = "0.2.21", features = ["trace"] }
 
 # The acceptor test reads back the line it logs for fail2ban
-tracing-subscriber = { version = "0.3.23", features = ["fmt"] }
+tracing-subscriber = { version = "0.3.24", features = ["fmt"] }
 
 # `test-util` is not part of tokio's `full`, and the socket tests need a paused
 # clock to reach the keepalive deadline without waiting for it.
@@ -76,7 +76,7 @@ tokio = { workspace = true, features = ["test-util"] }
 criterion = { version = "0.8.2", features = ["html_reports", "async_tokio"] }
 
 # Used to test certificate authentication with a different backend
-openssl = "0.10.82"
+openssl = "0.10.83"
 
 
 [[bench]]

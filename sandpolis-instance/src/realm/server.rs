@@ -270,7 +270,9 @@ pub fn realm_tls_config(
     let mut roots = RootCertStore::empty();
     let mut sni_resolver = ResolvesServerCertUsingSni::new();
 
-    let config = ServerConfig::builder();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
 
     for realm in realms.iter() {
         let db = &realm.database;
@@ -320,7 +322,9 @@ pub fn realm_tls_config(
     }
 
     Ok(config
-        .with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build()?)
+        .with_client_cert_verifier(
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider).build()?,
+        )
         .with_cert_resolver(Arc::new(sni_resolver)))
 }
 
@@ -464,8 +468,13 @@ mod test_realm_acceptor {
         roots.add(ca.cert.clone().try_into()?)?;
         let roots = Arc::new(roots);
 
-        let config = ServerConfig::builder()
-            .with_client_cert_verifier(WebPkiClientVerifier::builder(roots.clone()).build()?)
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()?
+            .with_client_cert_verifier(
+                WebPkiClientVerifier::builder_with_provider(roots.clone(), provider.clone())
+                    .build()?,
+            )
             .with_single_cert(
                 vec![server.cert.clone().try_into()?],
                 server
@@ -476,7 +485,8 @@ mod test_realm_acceptor {
                     .map_err(|_| anyhow!("Failed to parse key"))?,
             )?;
 
-        let client = ClientConfig::builder()
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
             .with_root_certificates(roots)
             .with_no_client_auth();
 
@@ -494,7 +504,6 @@ mod test_realm_acceptor {
     /// it.
     #[tokio::test]
     async fn rejected_certificate_logs_the_fail2ban_line() -> Result<()> {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (acceptor, client, server_name) = acceptor_and_anonymous_client()?;
 
         // Captured for this thread only; the current-thread runtime keeps the

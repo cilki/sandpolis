@@ -443,25 +443,16 @@ cd android && ./gradlew assembleDebug
 - ARP probe (`arp/`) — verify completeness
 - SMB probe (`smb.rs`) — `SmbFs` behind `crate::filesystem`, mirroring `NfsFs`.
   Its dependencies are worth understanding before touching them:
-  - `smb`/`smb-rpc` are the published 0.12.1 from crates.io. NTLM goes through
-    SPNEGO; `kerberos` stays off because probes are addressed by IP, with no
-    KDC or SPN. `smb_against_test_container` (an `#[ignore]` test in `smb.rs`)
-    covers auth and list/stat/read against the test container's Samba.
-  - `smb` pins `sspi =0.21.3`, and the published 0.21.3 pins exact release
-    candidates of `curve25519-dalek`/`ed25519-dalek`/`p256` (macOS/iOS-only,
-    but cargo resolves them everywhere) that no published `russh` agrees with.
-    `[patch.crates-io] sspi` points at the last upstream sspi-rs commit still
-    versioned 0.21.3, which has dropped those pins. Delete the patch once `smb`
-    moves to `sspi 0.22+` (afiffon/smb-rs#181, approved but unmerged). Until
-    then the tree carries two sspi versions: the patched 0.21.3 for `smb` and
-    0.23 from crates.io for the IronRDP crates.
-  - 0.12.1 can hang a directory listing on a multi-threaded runtime (a lost
-    `Notify` wakeup in `QueryDirectoryStream`); upstream fixed it in
-    `f4524d0` but hasn't released it yet. Take the next release.
-  - Share enumeration (`enumerate`, MS-SRVS over IPC$) only works against
-    Windows: `smb` speaks DCE/RPC over NDR64 only, and Samba rejects that
-    transfer syntax at bind time. Fixing it means adding NDR (32-bit) support
-    upstream, or at least accepting a partial BindAck.
+  - `smb`/`smb-rpc` are pinned to the upstream commit that moved to `sspi 0.24`
+    (afiffon/smb-rs#258), an unreleased 0.14.0. The published 0.13.0 pins
+    `sspi =0.23.1`, whose exact `picky` pin conflicts with the one IronRDP
+    carries, and cargo can't hold both. Go back to crates.io once 0.14.0 is
+    released. Until then, IronRDP and `smb` have to be bumped so that they agree
+    on one `sspi`.
+  - NTLM goes through SPNEGO; `kerberos` stays off because probes are addressed
+    by IP, with no KDC or SPN. `smb_against_test_container` (an `#[ignore]` test
+    in `smb.rs`) covers auth, share enumeration and list/stat/read against the
+    test container's Samba.
   - `smb` builds on `maybe-async` in async mode. Nothing else in the tree may
     enable `maybe-async/is_sync` (cargo unifies it across the whole build and
     smb stops compiling) — that's why the ARP sweep in `scan.rs` is hand-rolled

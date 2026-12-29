@@ -465,7 +465,7 @@ mod test {
 
     impl Harness {
         fn new() -> Result<Self> {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
 
             let database = test_db!(ConnectionData);
             let connections = database
@@ -480,7 +480,8 @@ mod test {
             // realm CA verifies peers, the server certificate is served by SNI.
             let mut roots = rustls::RootCertStore::empty();
             roots.add(ca.cert.clone().try_into()?)?;
-            let builder = rustls::ServerConfig::builder();
+            let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()?;
             let key = builder.crypto_provider().key_provider.load_private_key(
                 server_cert
                     .key
@@ -495,7 +496,10 @@ mod test {
                 rustls::sign::CertifiedKey::new(vec![server_cert.cert.clone().try_into()?], key),
             )?;
             let tls = builder
-                .with_client_cert_verifier(WebPkiClientVerifier::builder(Arc::new(roots)).build()?)
+                .with_client_cert_verifier(
+                    WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                        .build()?,
+                )
                 .with_cert_resolver(Arc::new(sni));
 
             let endpoint = webtransport::server_endpoint("127.0.0.1:0".parse()?, tls)?;

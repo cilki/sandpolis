@@ -667,10 +667,8 @@ mod test {
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let config = server::Config {
-                keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))],
-                ..Default::default()
-            };
+            let mut config = server::Config::default();
+            config.keys = vec![PrivateKey::from(Ed25519Keypair::from_seed(&[7; 32]))];
             let session = server::run_stream(Arc::new(config), stream, fake)
                 .await
                 .unwrap();

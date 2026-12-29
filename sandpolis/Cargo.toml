@@ -12,7 +12,7 @@ version = "8.0.0"
 roniker = { workspace = true, features = ["analyze"] }
 serde_json = { workspace = true }
 slint-build = { version = "1.19", optional = true }
-walkdir = "2"
+walkdir = "3"
 
 [dependencies]
 anyhow = { workspace = true }
@@ -54,7 +54,7 @@ tokio-stream = { workspace = true }
 tokio = { workspace = true }
 tower-http = { workspace = true }
 roniker = { workspace = true }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tracing = { workspace = true }
 validator = { workspace = true }
 
@@ -75,7 +75,7 @@ slint = { version = "1.19", optional = true, default-features = false, features 
 ] }
 
 # Client exclusive
-rpassword = { version = "7", optional = true }
+rpassword = { version = "8", optional = true }
 
 # GUI client exclusive
 bevy = { workspace = true, optional = true }

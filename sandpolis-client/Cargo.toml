@@ -42,7 +42,7 @@ rfd = { version = "0.18", optional = true }
 
 # Android file picking goes through the SAF document picker via JNI
 [target.'cfg(target_os = "android")'.dependencies]
-jni = { version = "0.22.4", optional = true }
+jni = { version = "0.22.5", optional = true }
 ndk-context = { version = "0.1", optional = true }
 
 [features]

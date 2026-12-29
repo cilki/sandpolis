@@ -9,7 +9,7 @@ version = "0.0.1"
 anyhow = { workspace = true }
 chrono = { workspace = true }
 inventory = { workspace = true }
-linux-audit-parser = "0.2.8"
+linux-audit-parser = "0.3.1"
 native_db = { workspace = true }
 native_model = { workspace = true }
 serde = { workspace = true }

@@ -50,25 +50,21 @@ mod server {
     /// DFS resolution is off: the probe was told which share to use, and a
     /// referral would silently send it to a different server.
     fn client_config(config: Option<&SmbProbeConfig>) -> ClientConfig {
-        ClientConfig {
-            dfs: false,
-            connection: ConnectionConfig {
-                port: Some(config.and_then(|c| c.port).unwrap_or(SMB_PORT)),
-                auth_methods: AuthMethodsConfig {
-                    ntlm: true,
-                    // Kerberos needs a KDC and a service ticket for a hostname;
-                    // probes are addressed by IP.
-                    kerberos: false,
-                },
-                // A server that only offers guest access won't sign, and refusing
-                // that would leave public shares unreachable.
-                allow_unsigned_guest_access: config
-                    .map(|c| c.username.is_none())
-                    .unwrap_or(true),
-                ..Default::default()
-            },
-            ..Default::default()
-        }
+        // Kerberos needs a KDC and a service ticket for a hostname; probes are
+        // addressed by IP.
+        let auth_methods = AuthMethodsConfig::default()
+            .with_ntlm(true)
+            .with_kerberos(false);
+        let connection = ConnectionConfig::default()
+            .with_port(Some(config.and_then(|c| c.port).unwrap_or(SMB_PORT)))
+            .with_auth_methods(auth_methods)
+            // A server that only offers guest access won't sign, and refusing
+            // that would leave public shares unreachable.
+            .with_allow_unsigned_guest_access(config.map(|c| c.username.is_none()).unwrap_or(true));
+
+        ClientConfig::default()
+            .with_dfs(false)
+            .with_connection(connection)
     }
 
     /// The account to authenticate as. An empty username is an anonymous session,
@@ -379,8 +375,7 @@ mod server {
         components.join("\\")
     }
 
-    /// A wide string as plain text. RPC strings are NUL-terminated and the
-    /// terminator survives the conversion.
+    /// A wide string as plain text, without the NUL some servers end one with.
     fn text(value: &impl std::fmt::Display) -> String {
         value.to_string().trim_end_matches('\0').to_string()
     }
@@ -395,11 +390,12 @@ mod server {
         }
     }
 
-    /// Seconds since the Unix epoch, or `None` when the server reports no time.
+    /// Seconds since the Unix epoch, or `None` when the server reports no
+    /// time (or one past year 9999).
     fn modified(time: FileTime) -> Option<i64> {
         match time.is_zero() {
             true => None,
-            false => Some(time.date_time().assume_utc().unix_timestamp()),
+            false => Some(time.try_date_time()?.assume_utc().unix_timestamp()),
         }
     }
 
@@ -439,16 +435,11 @@ mod server {
     }
 
     fn share_entry(info: &ShareInfo1) -> ShareEntry {
-        // The RPC strings arrive behind an NDR pointer and its alignment wrapper.
-        let name = info
-            .netname
-            .as_ref()
-            .map(|netname| text(&**netname))
-            .unwrap_or_default();
+        let name = info.netname.as_ref().map(text).unwrap_or_default();
         let comment = info
             .remark
             .as_ref()
-            .map(|remark| text(&**remark))
+            .map(text)
             .filter(|remark| !remark.is_empty());
 
         ShareEntry {
@@ -555,11 +546,7 @@ mod server {
 
         /// End-to-end against the probe test container's Samba
         /// (`sandpolis-probe/tests/`): NTLM session setup with Kerberos off,
-        /// then list/stat/read on the seeded tree.
-        ///
-        /// [`enumerate`] is deliberately not covered: `smb` speaks DCE/RPC over
-        /// NDR64 only, which Samba rejects at bind time, so share listing only
-        /// works against Windows servers.
+        /// share enumeration, then list/stat/read on the seeded tree.
         ///
         /// ```shell
         /// docker run --rm --network host -e SERVICES=smb sandpolis/test-probe
@@ -589,6 +576,12 @@ mod server {
             };
 
             let run = async {
+                let shares = enumerate(ip, Some(&config)).await.expect("list shares");
+                assert!(
+                    shares.iter().any(|s| s.name == "media" && s.kind == "Disk"),
+                    "{shares:?}"
+                );
+
                 let fs = SmbFs::mount(ip, &config).await.expect("mount share");
 
                 let mut root: Vec<String> =
