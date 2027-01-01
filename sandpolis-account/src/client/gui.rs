@@ -604,12 +604,12 @@ impl NodePanel for AccountPanel {
             return;
         };
         // The identity line above already carries the username, so the summary
-        // is the service it belongs to.
+        // is the service it belongs to, and what its integration reads from it.
         let theme = ctx.theme;
         ctx.children(|p| {
             p.spawn((
                 text(theme, "", theme.metrics.font_sm, Role::TextMuted),
-                bind_text(move || domain_of(account_id).unwrap_or_else(|| "Unknown".into())),
+                bind_text(move || summarize_account(account_id)),
             ));
         });
     }
@@ -624,6 +624,12 @@ impl NodePanel for AccountPanel {
             p.spawn((
                 text(theme, "", theme.metrics.font_md, Role::Text),
                 bind_text(move || describe_account(account_id)),
+            ));
+
+            p.spawn(heading(theme, "Integration"));
+            p.spawn((
+                text(theme, "", theme.metrics.font_sm, Role::Text),
+                bind_text(move || describe_integration(account_id)),
             ));
 
             p.spawn(heading(theme, "Links"));
@@ -663,6 +669,28 @@ fn describe_account(account_id: AccountId) -> String {
         lines.push(format!("Email: {email}"));
     }
     lines.join("\n")
+}
+
+/// The account's domain, and under it the gist of what its integration read.
+fn summarize_account(account_id: AccountId) -> String {
+    let domain = domain_of(account_id).unwrap_or_else(|| "Unknown".into());
+    match super::query_integration(account_id) {
+        Ok(Some(row)) => format!("{domain}\n{}", row.summary())
+            .trim_end()
+            .to_string(),
+        _ => domain,
+    }
+}
+
+/// Everything an account's integration read from the service.
+fn describe_integration(account_id: AccountId) -> String {
+    match super::query_integration(account_id) {
+        Ok(Some(row)) => row.to_string(),
+        Ok(None) => "No data. An `integration` on this account in the realm config reads some \
+                     from the service."
+            .into(),
+        Err(_) => "No integration data".into(),
+    }
 }
 
 /// What this account has in common with the rest of the estate.

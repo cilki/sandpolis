@@ -24,6 +24,7 @@ use validator::{Validate, ValidationError, ValidationErrors};
 pub mod client;
 pub mod config;
 pub mod favicon;
+pub mod integration;
 pub mod management;
 pub mod scrape;
 
@@ -44,7 +45,10 @@ pub fn persist_accounts(accounts: &[AccountData]) {
     ACCOUNT_PERSIST.persist(&accounts_to_config(accounts));
 }
 
-/// Rebuild the on-disk account list from the given accounts.
+/// Rebuild the on-disk account list from the given accounts, without their
+/// integrations (see [`AccountManagerConfig::replace_accounts`]).
+///
+/// [`AccountManagerConfig::replace_accounts`]: config::AccountManagerConfig::replace_accounts
 ///
 /// Sorted because the database scan returns rows in primary-key order, which is
 /// effectively random; without this the file would reshuffle on every write.
@@ -55,6 +59,7 @@ pub fn accounts_to_config(accounts: &[AccountData]) -> Vec<AccountConfig> {
             domain: a.domain.clone(),
             username: a.username.clone(),
             email: a.email.clone(),
+            integration: None,
         })
         .collect();
     accounts.sort_by(|a, b| {
@@ -102,6 +107,9 @@ impl AccountManager {
 
     /// Add the subsystem's background services to the server's runner.
     ///
+    /// Integrations aren't scraping, so `scrape.enabled` doesn't turn them off:
+    /// each one is asked for by name.
+    ///
     /// The config flags here are coarse startup switches: a service they turn off
     /// is never registered, so it doesn't appear in the client at all. Toggling a
     /// registered service on and off at runtime is the runner's job.
@@ -111,6 +119,14 @@ impl AccountManager {
         config: &config::AccountManagerConfig,
         runner: &mut sandpolis_instance::service::ServiceRunner,
     ) -> Result<()> {
+        integration::forget_unconfigured(&self.realm, &config.accounts)?;
+        if config.accounts.iter().any(|a| a.integration.is_some()) {
+            runner.register(integration::IntegrationService::new(
+                self.realm.clone(),
+                config,
+            )?);
+        }
+
         if !config.scrape.enabled {
             tracing::info!("Account scraping is disabled");
             return Ok(());
@@ -177,12 +193,44 @@ pub struct AccountData {
 }
 
 impl AccountData {
+    #[cfg(feature = "server")]
+    pub(crate) fn identity_key(&self) -> IdentityKey {
+        IdentityKey::new(
+            &self.domain,
+            self.username.as_deref(),
+            self.email.as_deref(),
+        )
+    }
+
     /// The best available human-readable identity for the account.
     pub fn identity(&self) -> &str {
         self.username
             .as_deref()
             .or(self.email.as_deref())
             .unwrap_or("(unknown)")
+    }
+}
+
+/// An account's identity, for comparing a config entry against a stored row.
+///
+/// Trimmed and case-insensitive, so that re-casing an entry in the config file
+/// doesn't make it another account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IdentityKey {
+    domain: String,
+    username: Option<String>,
+    email: Option<String>,
+}
+
+impl IdentityKey {
+    fn new(domain: &str, username: Option<&str>, email: Option<&str>) -> Self {
+        let normalize = |value: &str| value.trim().to_lowercase();
+        let optional = |value: Option<&str>| value.map(normalize).filter(|v| !v.is_empty());
+        Self {
+            domain: normalize(domain),
+            username: optional(username),
+            email: optional(email),
+        }
     }
 }
 

@@ -267,6 +267,34 @@ The two meet through components and one resource rather than through hooks:
 - Marker components gesso renders (`Offline`, `NeedsCredentials`,
   `TerrainMember`, `PanelIcon`) are set by whichever subsystem knows.
 
+#### Integrations
+
+An account can name an _integration_ in the realm config, which reads data about
+it from the service it's on. The GS does that about once a day, and the result
+is replicated to every client and shown on the account's node. AWS is the first
+one, and reads the account's bill:
+
+```ron
+(account: (accounts: [(
+    domain: "aws.amazon.com",
+    username: "alice",
+    integration: Aws(
+        access_key_id: Plaintext(".."),
+        secret_access_key: Plaintext(".."),
+    ),
+)]))
+```
+
+The key only needs to be allowed `ce:GetCostAndUsage`. The credentials stay in
+the config: the account rows in the database are replicated to clients, so they
+never hold any.
+
+Services change their APIs, so a failure says whose turn it is: the user's (the
+credentials were refused), nobody's (the service is down), or ours (the answer
+isn't what the integration expects). Adding a service, and checking the existing
+ones against their APIs, is what the `account-integration` skill in
+`.agents/skills` is for. It works as a prompt for any coding agent.
+
 #### Domains
 
 A _domain_ groups nodes under a shared name, which is drawn as a terrain. The

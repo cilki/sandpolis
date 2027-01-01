@@ -1,0 +1,76 @@
+{
+  "DimensionValueAttributes": [],
+  "GroupDefinitions": [
+    {
+      "Key": "SERVICE",
+      "Type": "DIMENSION"
+    }
+  ],
+  "ResultsByTime": [
+    {
+      "Estimated": false,
+      "Groups": [
+        {
+          "Keys": ["Amazon Simple Storage Service"],
+          "Metrics": {
+            "UnblendedCost": {
+              "Amount": "39.1603300457",
+              "Unit": "USD"
+            }
+          }
+        },
+        {
+          "Keys": ["AWS Lambda"],
+          "Metrics": {
+            "UnblendedCost": {
+              "Amount": "0",
+              "Unit": "USD"
+            }
+          }
+        }
+      ],
+      "TimePeriod": {
+        "End": "2026-12-01",
+        "Start": "2026-11-01"
+      },
+      "Total": {}
+    },
+    {
+      "Estimated": true,
+      "Groups": [
+        {
+          "Keys": ["Amazon Simple Storage Service"],
+          "Metrics": {
+            "UnblendedCost": {
+              "Amount": "0.1337464807",
+              "Unit": "USD"
+            }
+          }
+        },
+        {
+          "Keys": ["Amazon Elastic Compute Cloud - Compute"],
+          "Metrics": {
+            "UnblendedCost": {
+              "Amount": "12.5",
+              "Unit": "USD"
+            }
+          }
+        },
+        {
+          "Keys": ["Tax"],
+          "Metrics": {
+            "UnblendedCost": {
+              "Amount": "-1.5E-7",
+              "Unit": "USD"
+            }
+          }
+        }
+      ],
+      "TimePeriod": {
+        "End": "2027-01-01",
+        "Start": "2026-12-01"
+      },
+      "Total": {}
+    }
+  ]
+}

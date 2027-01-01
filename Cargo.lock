@@ -12606,6 +12606,7 @@ name = "sandpolis-account"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "bevy",
  "bevy_rapier2d",
  "bevy_svg",
@@ -12617,11 +12618,13 @@ dependencies = [
  "rand 0.10.5",
  "regex",
  "reqwest",
+ "roniker 0.7.0",
  "sandpolis-client",
  "sandpolis-instance",
  "sandpolis-macros",
  "serde",
  "serde_cbor",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",

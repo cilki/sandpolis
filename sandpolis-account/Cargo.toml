@@ -11,6 +11,7 @@ validator = { workspace = true }
 native_db = { workspace = true }
 native_model = { workspace = true }
 rand = { workspace = true }
+roniker = { workspace = true }
 serde = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
@@ -19,9 +20,11 @@ inventory = { workspace = true }
 chrono = { workspace = true }
 serde_cbor = { workspace = true, optional = true }
 
-# Scraping (server only)
+# Scraping and integrations (server only)
+aws-lc-rs = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 sandpolis-instance = { path = "../sandpolis-instance", version = "0.0.1" }
 sandpolis-macros = { path = "../sandpolis-macros", version = "0.0.1" }
@@ -35,7 +38,14 @@ sandpolis-client = { path = "../sandpolis-client", version = "0.0.1", optional =
 
 [features]
 agent = []
-server = ["dep:reqwest", "dep:regex", "dep:url", "sandpolis-instance/server"]
+server = [
+  "dep:aws-lc-rs",
+  "dep:reqwest",
+  "dep:regex",
+  "dep:serde_json",
+  "dep:url",
+  "sandpolis-instance/server",
+]
 client = [
   "sandpolis-instance/client",
   "dep:bevy",

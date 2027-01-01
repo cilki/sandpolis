@@ -1,3 +1,4 @@
+use roniker::Secret;
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -13,6 +14,25 @@ pub struct AccountManagerConfig {
     pub scrape: ScrapeConfig,
 }
 
+impl AccountManagerConfig {
+    /// Replace the account list, keeping the integration of every account that
+    /// is still on it.
+    ///
+    /// The new list comes from the database, which never holds an integration:
+    /// its rows are replicated to clients, and an integration has credentials
+    /// in it. The config is the only place they're kept.
+    pub fn replace_accounts(&mut self, mut accounts: Vec<AccountConfig>) {
+        for account in &mut accounts {
+            account.integration = self
+                .accounts
+                .iter()
+                .filter(|previous| previous.identity_key() == account.identity_key())
+                .find_map(|previous| previous.integration.clone());
+        }
+        self.accounts = accounts;
+    }
+}
+
 /// An account as it appears in the config file.
 ///
 /// The database holds more than this (an account id, a value, an associated
@@ -26,6 +46,42 @@ pub struct AccountConfig {
     pub username: Option<String>,
 
     pub email: Option<String>,
+
+    /// Reads data about the account, like its bill, from the service it's on.
+    pub integration: Option<IntegrationConfig>,
+}
+
+impl AccountConfig {
+    pub(crate) fn identity_key(&self) -> crate::IdentityKey {
+        crate::IdentityKey::new(
+            &self.domain,
+            self.username.as_deref(),
+            self.email.as_deref(),
+        )
+    }
+}
+
+/// The service an account's data is read from, with the credentials for it:
+/// `Aws(access_key_id: Plaintext(".."), secret_access_key: Plaintext(".."))`.
+///
+/// How each one works is in the module of the same name under
+/// [`crate::integration`].
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum IntegrationConfig {
+    Aws(AwsConfig),
+}
+
+/// An IAM access key. All it needs to be allowed is `ce:GetCostAndUsage`.
+///
+/// AWS charges the account $0.01 for each request, which is made about once a
+/// day.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AwsConfig {
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret")]
+    pub access_key_id: Secret,
+
+    #[serde(serialize_with = "sandpolis_instance::realm::config::serialize_secret")]
+    pub secret_access_key: Secret,
 }
 
 /// Settings shared by every scraping task.

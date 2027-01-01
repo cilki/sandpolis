@@ -4,7 +4,8 @@
 //! GUI reads them synchronously out of the client's local database.
 
 use crate::favicon::FaviconData;
-use crate::{AccountData, AccountLinkData};
+use crate::integration::IntegrationData;
+use crate::{AccountData, AccountId, AccountLinkData};
 use native_model::Model;
 
 pub mod gui;
@@ -24,6 +25,11 @@ pub fn favicon_model_id() -> u32 {
     <FaviconData as Model>::native_model_id()
 }
 
+/// The sync model id for what integrations read about accounts.
+pub fn integration_model_id() -> u32 {
+    <IntegrationData as Model>::native_model_id()
+}
+
 /// Subscribe to live account updates. Accounts aren't scoped to an instance, so
 /// the subscription covers every account the server knows about.
 pub fn subscribe() {
@@ -35,8 +41,13 @@ pub fn unsubscribe() {
     sandpolis_client::sync::unsubscribe_all(account_model_ids(), None);
 }
 
-fn account_model_ids() -> [u32; 3] {
-    [account_model_id(), link_model_id(), favicon_model_id()]
+fn account_model_ids() -> [u32; 4] {
+    [
+        account_model_id(),
+        link_model_id(),
+        favicon_model_id(),
+        integration_model_id(),
+    ]
 }
 
 /// Every account in the client's local database.
@@ -52,4 +63,10 @@ pub fn query_links() -> anyhow::Result<Vec<AccountLinkData>> {
 /// Every domain favicon in the client's local database.
 pub fn query_favicons() -> anyhow::Result<Vec<FaviconData>> {
     sandpolis_client::sync::scan_all()
+}
+
+/// What the account's integration last read, if it has one.
+pub fn query_integration(account_id: AccountId) -> anyhow::Result<Option<IntegrationData>> {
+    let rows: Vec<IntegrationData> = sandpolis_client::sync::scan_all()?;
+    Ok(rows.into_iter().find(|row| row.account_id == account_id))
 }

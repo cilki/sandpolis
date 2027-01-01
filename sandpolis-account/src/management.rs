@@ -34,6 +34,7 @@ pub enum AccountMgmtResponse {
 mod server {
     use super::*;
     use crate::config::AccountConfig;
+    use crate::integration::IntegrationData;
     use crate::{AccountData, AccountLinkData, AccountLinkType};
     use anyhow::{Result, bail};
     use sandpolis_instance::database::{DataScope, RealmDatabase};
@@ -154,22 +155,6 @@ mod server {
         Ok(())
     }
 
-    /// An account's identity, for comparing a config entry against a stored row.
-    ///
-    /// Compared case-insensitively, like the identities [`derive_links`] matches
-    /// on, so re-casing an entry in the config file doesn't duplicate it.
-    fn identity_key(
-        domain: &str,
-        username: Option<&str>,
-        email: Option<&str>,
-    ) -> (String, Option<String>, Option<String>) {
-        (
-            domain.to_lowercase(),
-            username.map(str::to_lowercase),
-            email.map(str::to_lowercase),
-        )
-    }
-
     /// Import configured accounts that aren't stored yet, then write the merged
     /// set back to the config file.
     ///
@@ -178,7 +163,7 @@ mod server {
     pub fn seed(realm: &RealmDatabase, configured: &[AccountConfig]) -> Result<()> {
         let mut seen: Vec<_> = accounts(realm)?
             .iter()
-            .map(|a| identity_key(&a.domain, a.username.as_deref(), a.email.as_deref()))
+            .map(AccountData::identity_key)
             .collect();
 
         let mut added = 0;
@@ -196,7 +181,7 @@ mod server {
             };
 
             // Also catches duplicates within the config itself.
-            let key = identity_key(&domain, username.as_deref(), email.as_deref());
+            let key = account.identity_key();
             if seen.contains(&key) {
                 continue;
             }
@@ -247,6 +232,15 @@ mod server {
             .filter(|l| l.source == id || l.target == id)
         {
             rw.remove(link)?;
+        }
+
+        let integrations: Vec<IntegrationData> = rw
+            .scan()
+            .primary::<IntegrationData>()?
+            .all()?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for row in integrations.into_iter().filter(|i| i.account_id == id) {
+            rw.remove(row)?;
         }
 
         rw.commit()?;
@@ -379,7 +373,7 @@ mod server {
         }
 
         fn realm() -> Result<RealmDatabase> {
-            let db: DatabaseManager = test_db!(AccountData, AccountLinkData);
+            let db: DatabaseManager = test_db!(AccountData, AccountLinkData, IntegrationData);
             db.realm(RealmName::default())
         }
 
@@ -388,6 +382,7 @@ mod server {
                 domain: domain.into(),
                 username: username.map(Into::into),
                 email: email.map(Into::into),
+                integration: None,
             }
         }
 
@@ -496,7 +491,7 @@ mod server {
         }
 
         #[test]
-        fn delete_removes_account_and_its_links() -> Result<()> {
+        fn delete_removes_everything_about_the_account() -> Result<()> {
             let realm = realm()?;
 
             add(&realm, "github.com", Some("alice"), None)?;
@@ -507,11 +502,20 @@ mod server {
                 .into_iter()
                 .find(|a| a.domain == "gitlab.com")
                 .expect("account exists");
+            let rw = realm.write(DataScope::Global)?;
+            rw.insert(IntegrationData {
+                account_id: target.account_id,
+                ..Default::default()
+            })?;
+            rw.commit()?;
+
             delete(&realm, target.account_id)?;
             recompute_links(&realm)?;
 
             assert_eq!(accounts(&realm)?.len(), 1);
             assert!(links(&realm)?.is_empty());
+            let r = realm.r_transaction()?;
+            assert_eq!(r.len().primary::<IntegrationData>()?, 0);
             Ok(())
         }
 

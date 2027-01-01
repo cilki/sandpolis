@@ -739,6 +739,59 @@ mod test_realm_config {
         Ok(())
     }
 
+    /// The account list written back comes from the database, which doesn't have
+    /// the integrations. They stay, encrypted, for as long as their account does.
+    #[cfg(feature = "account")]
+    #[test]
+    fn write_back_keeps_integrations() -> Result<()> {
+        use sandpolis_account::config::{AccountConfig, AwsConfig, IntegrationConfig};
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("integrations.realm.ron");
+        std::fs::write(
+            &path,
+            r#"(account: (accounts: [
+                (domain: "aws.amazon.com", username: "Alice", integration: Aws(
+                    access_key_id: Plaintext("hunter-id"),
+                    secret_access_key: Plaintext("hunter-key"),
+                )),
+                (domain: "aws.amazon.com", username: "bob", integration: Aws(
+                    access_key_id: Plaintext("hunter-bob"),
+                    secret_access_key: Plaintext("hunter-bob"),
+                )),
+            ]))"#,
+        )?;
+        let passphrase = Some(Secret::new("correct horse".to_string()));
+
+        let account = |username: &str| AccountConfig {
+            domain: "aws.amazon.com".into(),
+            username: Some(username.into()),
+            ..Default::default()
+        };
+        let mut config = RealmConfig::load_with(&path, passphrase.clone())?;
+        config.modify(|c| {
+            // Bob was deleted, and Carol is new.
+            c.account
+                .replace_accounts(vec![account("alice"), account("carol")]);
+            Ok(())
+        })?;
+
+        let written = std::fs::read_to_string(&path)?;
+        assert!(!written.contains("hunter"), "{written}");
+        assert_eq!(written.matches("Encrypted(").count(), 2, "{written}");
+
+        let accounts = RealmConfig::load_with(&path, passphrase)?.account.accounts;
+        assert_eq!(
+            accounts[0].integration,
+            Some(IntegrationConfig::Aws(AwsConfig {
+                access_key_id: Secret::new("hunter-id".into()),
+                secret_access_key: Secret::new("hunter-key".into()),
+            }))
+        );
+        assert_eq!(accounts[1], account("carol"));
+        Ok(())
+    }
+
     /// Every probe credential is a secret: each is encrypted on write-back and
     /// comes back as it was. One serialized the default way would come back as
     /// a placeholder instead.

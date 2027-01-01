@@ -257,7 +257,7 @@ fn install_persist_callbacks(options: &RuntimeOptions, stratum: &crate::ServerSt
                 1 => realms_config[0].modify(|c| {
                     // Only the account list is replaced; `account.scrape` and
                     // every other section keep whatever is on disk.
-                    c.account.accounts = accounts.clone();
+                    c.account.replace_accounts(accounts);
                     Ok(())
                 }),
                 0 => Ok(()),

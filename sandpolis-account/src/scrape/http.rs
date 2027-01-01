@@ -2,6 +2,7 @@
 
 use crate::config::ScrapeConfig;
 use anyhow::{Result, bail};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, redirect::Policy};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -27,7 +28,7 @@ impl Fetched {
 /// budget, one response size limit.
 #[derive(Clone)]
 pub struct HttpFetcher {
-    client: reqwest::Client,
+    client: Client,
     /// Caps outbound requests in flight across every service that holds a clone
     /// of this fetcher, so adding scrapers doesn't multiply the load we put on
     /// the network (or on any one site).
@@ -37,12 +38,22 @@ pub struct HttpFetcher {
 
 impl HttpFetcher {
     pub fn new(config: &ScrapeConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
+        // Scraping follows links into untrusted territory; a redirect chain is
+        // fine but shouldn't be unbounded.
+        Self::with_redirects(config, Policy::limited(5))
+    }
+
+    /// A fetcher for services' APIs, which doesn't follow redirects: requests
+    /// to those carry credentials, and only go where they were addressed.
+    pub fn for_api(config: &ScrapeConfig) -> Result<Self> {
+        Self::with_redirects(config, Policy::none())
+    }
+
+    fn with_redirects(config: &ScrapeConfig, redirects: Policy) -> Result<Self> {
+        let client = Client::builder()
             .user_agent(config.user_agent.clone())
             .timeout(Duration::from_secs(config.request_timeout))
-            // Scraping follows links into untrusted territory; a redirect chain
-            // is fine but shouldn't be unbounded.
-            .redirect(reqwest::redirect::Policy::limited(5))
+            .redirect(redirects)
             .build()?;
 
         Ok(Self {
@@ -77,20 +88,38 @@ impl HttpFetcher {
             .and_then(|v| v.to_str().ok())
             .map(|v| v.to_string());
 
-        let mut response = response;
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            if body.len() + chunk.len() > self.max_bytes {
-                bail!("{url} exceeds the {} byte response limit", self.max_bytes);
-            }
-            body.extend_from_slice(&chunk);
-        }
-
         Ok(Fetched {
             url: final_url,
             content_type,
-            body,
+            body: self.read(response).await?,
         })
+    }
+
+    /// Send a request to a service's API. Whatever it answers is returned, error
+    /// statuses included, because their body says what was wrong.
+    pub async fn call(
+        &self,
+        request: impl FnOnce(&Client) -> RequestBuilder,
+    ) -> Result<(StatusCode, Vec<u8>)> {
+        let _permit = self.budget.acquire().await?;
+
+        let response = request(&self.client).send().await?;
+        Ok((response.status(), self.read(response).await?))
+    }
+
+    async fn read(&self, mut response: Response) -> Result<Vec<u8>> {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if body.len() + chunk.len() > self.max_bytes {
+                bail!(
+                    "{} exceeds the {} byte response limit",
+                    response.url(),
+                    self.max_bytes
+                );
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 }
 
